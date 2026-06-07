@@ -264,18 +264,18 @@ void pdf_page_size(const Pdf *p, int page, float *w, float *h) {
     if (h) *h = dh;
 }
 
-bool pdf_render(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *rgba) {
-    if (!p || !p->doc || out_w <= 0 || out_h <= 0 || !rgba) return false;
+bool pdf_render_ex(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *out, bool rgba) {
+    if (!p || !p->doc || out_w <= 0 || out_h <= 0 || !out) return false;
     if (page < 0 || page >= p->page_count) return false;
     bool ok = false;
     LOCK();
     FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
     if (pg) {
-        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(out_w, out_h, FPDFBitmap_BGRA, rgba, out_w * 4);
+        FPDF_BITMAP bmp = FPDFBitmap_CreateEx(out_w, out_h, FPDFBitmap_BGRA, out, out_w * 4);
         if (bmp) {
             FPDFBitmap_FillRect(bmp, 0, 0, out_w, out_h, 0xFFFFFFFF);   // white page
-            // FPDF_REVERSE_BYTE_ORDER makes the buffer come out RGBA (raylib-ready).
-            int flags = FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER;
+            // FPDF_REVERSE_BYTE_ORDER yields RGBA (raylib); without it, BGRA (GDI).
+            int flags = FPDF_ANNOT | (rgba ? FPDF_REVERSE_BYTE_ORDER : 0);
             FPDF_RenderPageBitmap(bmp, pg, 0, 0, out_w, out_h, rotate & 3, flags);
             FPDFBitmap_Destroy(bmp);
             ok = true;
@@ -284,6 +284,10 @@ bool pdf_render(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *rgb
     }
     UNLOCK();
     return ok;
+}
+
+bool pdf_render(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *rgba) {
+    return pdf_render_ex(p, page, out_w, out_h, rotate, rgba, true);
 }
 
 // ---- outline ----

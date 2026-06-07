@@ -10,6 +10,7 @@
 #include "osdoc.h"
 #include "config.h"
 #include "singleinst.h"
+#include "print.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -147,6 +148,12 @@ static void ic_note(float cx, float cy, float r, Color c) {    // sticky note
     DrawRectangleRoundedLines((Rectangle){ cx - r, cy - r * 0.8f, r * 2, r * 1.6f }, 0.18f, 6, c);
     DrawLineEx((Vector2){ cx - r * 0.5f, cy - r * 0.2f }, (Vector2){ cx + r * 0.5f, cy - r * 0.2f }, IT, c);
     DrawLineEx((Vector2){ cx - r * 0.5f, cy + r * 0.25f }, (Vector2){ cx + r * 0.2f, cy + r * 0.25f }, IT, c);
+}
+static void ic_print(float cx, float cy, float r, Color c) {   // printer
+    DrawRectangleRoundedLines((Rectangle){ cx - r, cy - r * 0.35f, r * 2, r * 1.05f }, 0.25f, 6, c);
+    DrawRectangleLinesEx((Rectangle){ cx - r * 0.6f, cy - r, r * 1.2f, r * 0.7f }, IT, c);
+    DrawRectangleLinesEx((Rectangle){ cx - r * 0.6f, cy + r * 0.45f, r * 1.2f, r * 0.6f }, IT, c);
+    DrawCircleV((Vector2){ cx + r * 0.6f, cy + r * 0.02f }, 1.6f, c);
 }
 
 // ---------- global state ----------
@@ -488,6 +495,7 @@ int main(int argc, char **argv) {
         // right cluster
         float BS = 32, GAPB = 40, bx = (float)W - 18 - BS;
         Rectangle fullR = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle prtR  = { bx, by - 16, BS, BS }; bx -= GAPB;
         Rectangle setR  = { bx, by - 16, BS, BS }; bx -= GAPB;
         Rectangle srchR = { bx, by - 16, BS, BS }; bx -= GAPB;
         Rectangle thmR  = { bx, by - 16, BS, BS }; bx -= GAPB;
@@ -585,6 +593,7 @@ int main(int argc, char **argv) {
             if (IsKeyPressed(KEY_V)) { g_tool = TOOL_SELECT; osd("Select tool"); }
             if (IsKeyPressed(KEY_H)) { g_tool = TOOL_HAND; osd("Hand tool"); }
             if (g_have_doc && ctrl && IsKeyPressed(KEY_S)) { if (IsKeyDown(KEY_LEFT_SHIFT)) { char out[1024]; if (os_save_pdf_file(GetFileName(g_file), out, sizeof out) && pdf_save(P, out)) osd("Saved a copy"); } else { if (pdf_save(P, g_file)) osd("Saved"); else osd("Save failed"); } }
+            if (g_have_doc && ctrl && IsKeyPressed(KEY_P)) osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled");
             if (ctrl && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)))      { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
             if (ctrl && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
             if (ctrl && IsKeyPressed(KEY_ZERO)) { view_set_fit(&V, FIT_PAGE);  osd("Fit page"); }
@@ -637,6 +646,7 @@ int main(int argc, char **argv) {
             else if (CheckCollisionPointRec(mp, thmR))  { g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS; consumed = true; }
             else if (CheckCollisionPointRec(mp, srchR)) { g_panel = (g_panel == PANEL_SEARCH) ? PANEL_NONE : PANEL_SEARCH; consumed = true; }
             else if (CheckCollisionPointRec(mp, setR))  { g_panel = (g_panel == PANEL_SETTINGS) ? PANEL_NONE : PANEL_SETTINGS; consumed = true; }
+            else if (g_have_doc && CheckCollisionPointRec(mp, prtR)) { osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled"); consumed = true; }
             else if (CheckCollisionPointRec(mp, fullR)) { toggle_fullscreen(); consumed = true; }
         }
         // tool buttons (separate block so it doesn't break the else-if chain above)
@@ -892,6 +902,7 @@ int main(int argc, char **argv) {
         ic_grid(thmR.x + 16, thmR.y + 16, 9, g_panel == PANEL_THUMBS ? ACCENT : (CheckCollisionPointRec(mp, thmR) ? TXT : MUT));
         ic_magnifier(srchR.x + 16, srchR.y + 16, 10, g_panel == PANEL_SEARCH ? ACCENT : (CheckCollisionPointRec(mp, srchR) ? TXT : MUT));
         ic_gear(setR.x + 16, setR.y + 16, 9, g_panel == PANEL_SETTINGS ? ACCENT : (CheckCollisionPointRec(mp, setR) ? TXT : MUT));
+        if (g_have_doc) ic_print(prtR.x + 16, prtR.y + 16, 9, CheckCollisionPointRec(mp, prtR) ? TXT : MUT);
         ic_full(fullR.x + 16, fullR.y + 16, 9, CheckCollisionPointRec(mp, fullR) ? TXT : MUT);
 
         // ---- right panel ----

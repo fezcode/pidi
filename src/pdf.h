@@ -51,6 +51,8 @@ void pdf_page_size(const Pdf *p, int page, float *w, float *h);
 // Render `page` into `rgba` (caller-owned, out_w*out_h*4 bytes, RGBA8888).
 // rotate ∈ {0,1,2,3} = 0/90/180/270 clockwise. Includes existing annotations.
 bool pdf_render(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *rgba);
+// Same, but `rgba=false` yields BGRA byte order (for Win32 GDI / printing).
+bool pdf_render_ex(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *out, bool rgba);
 
 // Flatten the document outline into `items` (up to cap). Returns the count.
 int  pdf_outline(Pdf *p, PdfOutlineItem *items, int cap);
