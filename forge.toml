@@ -1,0 +1,92 @@
+[app]
+name    = "pidi"
+version = "0.1.0"
+id      = "io.pidi.pidi"
+
+[meta]
+publisher = "Şamil Bülbül (Fezcode)"
+comments  = "Native, resizable PDF reader"
+
+[ui]
+theme        = "console"
+window_title = "pidi Setup"
+
+[install]
+default_dir = "${PROGRAMFILES}/pidi"
+
+# Settings live in %APPDATA%\pidi (outside the install dir), so uninstall
+# never touches them - nothing to keep here.
+[uninstall]
+keep = []
+
+[[steps]]
+type  = "welcome"
+title = "pidi 0.1.0"
+body  = "This wizard will install pidi 0.1.0 on your computer.\n\npidi is a native, resizable PDF reader (PDFium-powered, tivi-styled): view, search, annotate, fill forms and print.\n\nClick Next to continue."
+
+[[steps]]
+type  = "license"
+title = "License"
+body  = "pidi is released into the public domain. It bundles PDFium (BSD) and raylib (zlib); their licenses apply to those components."
+file  = "LICENSE.txt"
+
+[[steps]]
+type  = "folder"
+title = "Select Folder"
+body  = "Choose where to install pidi 0.1.0."
+
+[[steps]]
+type  = "shortcuts"
+title = "Select Optional Tasks"
+body  = "Check the items you would like the installer to perform."
+
+[[steps]]
+type  = "install"
+title = "Installing..."
+body  = "Copying files to your system."
+
+[[steps]]
+type  = "finish"
+title = "Installation Complete"
+body  = "pidi has been installed successfully.\n\nClick Finish to close the installer."
+
+[[steps.launches]]
+kind    = "app"
+target  = "${INSTALLDIR}/pidi.exe"
+label   = "Run pidi after install"
+checked = true
+
+# Application payload - staged by installer.ps1 (pidi.exe + pdfium.dll + DLLs).
+[[dirs]]
+src = "dist/win-x64"
+dst = "${INSTALLDIR}"
+
+[[shortcuts]]
+target   = "${INSTALLDIR}/pidi.exe"
+location = "${DESKTOP}/pidi.lnk"
+name     = "pidi"
+icon     = "${INSTALLDIR}/pidi.exe"
+label    = "Create Desktop Shortcut"
+optional = true
+default  = true
+
+[[shortcuts]]
+target   = "${INSTALLDIR}/pidi.exe"
+location = "${STARTMENU}/pidi/pidi.lnk"
+name     = "pidi"
+icon     = "${INSTALLDIR}/pidi.exe"
+label    = "Create Start Menu Entry"
+optional = true
+default  = true
+
+[[registry]]
+hive  = "HKLM"
+key   = "Software\\pidi\\pidi"
+value = "InstallDir"
+data  = "${INSTALLDIR}"
+
+[[registry]]
+hive  = "HKLM"
+key   = "Software\\pidi\\pidi"
+value = "Version"
+data  = "0.1.0"

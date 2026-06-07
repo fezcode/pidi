@@ -334,11 +334,18 @@ static void print_help(void) {
 "Options:\n"
 "  -h, --help       Show this help and exit\n"
 "  -v, --version    Show version and exit\n"
-"  --probe FILE     Print page count / encryption / form type (diagnostic)\n\n"
-"Keys:\n"
-"  Ctrl+O Open    Ctrl++/- Zoom   Ctrl+0 Fit page   Ctrl+2 Fit width\n"
-"  PageUp/Down Prev/next page     Home/End First/last   Arrows/Space Scroll\n"
-"  Ctrl+L / F11 Fullscreen        O Outline   T Thumbnails   Esc Back\n\n"
+"  --probe FILE     Print page count / title / page size (diagnostic)\n\n"
+"View:\n"
+"  Ctrl++ / Ctrl+-  Zoom in / out         Ctrl+0  Fit page\n"
+"  Ctrl+1 Actual    Ctrl+2  Fit width     Ctrl+wheel  Zoom to cursor\n"
+"  PageUp/Down Prev/next page   Home/End First/last   Arrows/Space Scroll\n"
+"  Ctrl+L / F11 Fullscreen      O Outline  T Thumbnails  Esc Back\n\n"
+"Read & annotate:\n"
+"  Ctrl+F Find      F3 Next match         Ctrl+C  Copy selection\n"
+"  V Select tool    H Hand tool           Tools: select/hand/highlight/pen/note\n"
+"  Right-click a selection for Copy / Highlight / Underline / Strike / Search\n"
+"  Click a form field to fill or toggle it\n"
+"  Ctrl+S Save      Ctrl+Shift+S Save as  Ctrl+P  Print\n\n"
 "Drag & drop PDFs onto the window to open them.\n", PIDI_VERSION);
 }
 
