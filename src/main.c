@@ -188,6 +188,9 @@ static bool  g_inking; static int g_ink_page, g_ink_n; static float g_ink_pts[IN
 static bool g_noteinput; static char g_note_buf[256]; static int g_note_page, g_note_dx, g_note_dy;
 static float g_note_sx, g_note_sy, g_note_sw, g_note_sh;
 
+// form text-field entry
+static bool g_forminput; static char g_form_buf[1024]; static int g_form_page, g_form_dx, g_form_dy;
+
 // context menu
 static bool  g_ctx; static float g_ctx_x, g_ctx_y; static int g_ctx_kind; // 0 = selection, 1 = annotation
 static int   g_ctx_apage = -1, g_ctx_aidx = -1;
@@ -269,7 +272,8 @@ static bool open_path(const char *path, const char *password) {
     V.mode = CFG.layout_mode; V.fit = CFG.fit_mode; V.dirty = true;
     refresh_outline();
     config_add_recent(&CFG, path);
-    note("Opened  %s", GetFileName(path));
+    if (pdf_has_forms(P)) note("Fillable form — click a field to fill it");
+    else note("Opened  %s", GetFileName(path));
     g_pw_active = false;
     return true;
 }
@@ -561,6 +565,11 @@ int main(int argc, char **argv) {
                 g_noteinput = false;
             }
             if (IsKeyPressed(KEY_ESCAPE)) g_noteinput = false;
+        } else if (g_forminput) {
+            int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_form_buf); if (ch >= 32 && n < (int)sizeof g_form_buf - 1) { g_form_buf[n] = (char)ch; g_form_buf[n + 1] = 0; } }
+            if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_form_buf); if (n) g_form_buf[n - 1] = 0; }
+            if (IsKeyPressed(KEY_ENTER)) { if (pdf_form_set_text(P, g_form_buf)) { raster_invalidate(g_form_page); osd("Field filled"); } g_forminput = false; }
+            if (IsKeyPressed(KEY_ESCAPE)) g_forminput = false;
         } else if (g_search_focus) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_search_query); if (ch >= 32 && n < (int)sizeof g_search_query - 1) { g_search_query[n] = (char)ch; g_search_query[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_search_query); if (n) g_search_query[n - 1] = 0; }
@@ -714,8 +723,16 @@ int main(int argc, char **argv) {
             } else if (!g_panning && !g_has_sel && g_tool != TOOL_INK) {
                 Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
                 if (pg >= 0) {
-                    if (now - last_click_t < 0.32) { toggle_fullscreen(); last_click_t = -1; }
-                    else { last_click_t = now; PdfLink lk; if (pdf_link_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, &lk) && lk.valid) { if (lk.is_uri) { os_open_url(lk.uri); osd("Opening link…"); } else if (lk.dest_page >= 0) view_goto_page(&V, lk.dest_page); } }
+                    int handled = 0;
+                    if (pdf_has_forms(P) && (g_tool == TOOL_SELECT || g_tool == TOOL_HAND)) {
+                        char fv[1024]; int ft = pdf_form_field_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, fv, sizeof fv);
+                        if (ft == PDF_FIELD_TEXT) { pdf_form_click(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y); g_forminput = true; snprintf(g_form_buf, sizeof g_form_buf, "%s", fv); g_form_page = pg; g_form_dx = (int)mp.x; g_form_dy = (int)mp.y; handled = 1; }
+                        else if (ft == PDF_FIELD_BUTTON) { pdf_form_click(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y); raster_invalidate(pg); osd("Field updated"); handled = 1; }
+                    }
+                    if (!handled) {
+                        if (now - last_click_t < 0.32) { toggle_fullscreen(); last_click_t = -1; }
+                        else { last_click_t = now; PdfLink lk; if (pdf_link_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, &lk) && lk.valid) { if (lk.is_uri) { os_open_url(lk.uri); osd("Opening link…"); } else if (lk.dest_page >= 0) view_goto_page(&V, lk.dest_page); } }
+                    }
                 }
             }
             g_press_in_canvas = false; g_panning = false; g_selecting = false;
@@ -1034,6 +1051,19 @@ int main(int argc, char **argv) {
             char shown[300]; snprintf(shown, sizeof shown, "%s|", g_note_buf);
             draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, fld.width - 16);
             DrawTextEx(fSmall, "Enter = add     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
+        }
+
+        // ---- form-field entry ----
+        if (g_forminput) {
+            float bw = 360, bh = 122, bx = clampf((float)g_form_dx, 8, W - bw - 8), byy = clampf((float)g_form_dy, TBH + 8, H - bh - 8);
+            DrawRectangleRounded((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, PANELC);
+            DrawRectangleRoundedLines((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, alpha(ACCENT, 110));
+            DrawTextEx(fUI, "Form field", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
+            Rectangle fld = { bx + 16, byy + 44, bw - 32, 34 };
+            DrawRectangleRounded(fld, 0.3f, 8, BG1);
+            char shown[1100]; snprintf(shown, sizeof shown, "%s|", g_form_buf);
+            draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, fld.width - 16);
+            DrawTextEx(fSmall, "Enter = fill     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
         }
 
         // ---- password modal ----

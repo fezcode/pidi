@@ -107,4 +107,17 @@ bool pdf_annot_delete(Pdf *p, int page, int index);
 bool pdf_save(Pdf *p, const char *out_path);   // write full document (with edits)
 bool pdf_is_dirty(Pdf *p);                      // unsaved annotation changes?
 
+// ---- AcroForm filling (Phase D) ----
+enum { PDF_FIELD_NONE = 0, PDF_FIELD_TEXT = 1, PDF_FIELD_BUTTON = 2 };
+void pdf_form_init(Pdf *p);     // set up the form-fill environment (called on open)
+bool pdf_has_forms(Pdf *p);
+// Classify the form field under a device point: PDF_FIELD_*; fills value_out (UTF-8)
+// with the field's current text (for PDF_FIELD_TEXT).
+int  pdf_form_field_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate,
+                       int dx, int dy, char *value_out, int valcap);
+// Send a click (down+up) — toggles checkboxes/radios/buttons, focuses text fields.
+void pdf_form_click(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy);
+// Replace the currently-focused text field's contents.
+bool pdf_form_set_text(Pdf *p, const char *utf8);
+
 #endif

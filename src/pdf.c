@@ -6,6 +6,7 @@
 #include "fpdf_text.h"
 #include "fpdf_annot.h"
 #include "fpdf_save.h"
+#include "fpdf_formfill.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,13 @@ struct Pdf {
     int   match_n, match_cap;
 
     bool  dirty;              // unsaved annotation edits
+
+    // AcroForm fill environment
+    FPDF_FORMHANDLE form;
+    int             form_type;          // FORMTYPE_* (0 = none)
+    FPDF_PAGE       form_pageobj;
+    int             form_pageidx;
+    struct FFIBox  *ffi;                 // FPDF_FORMFILLINFO + back-pointer (alloc'd)
 };
 
 // ---- helpers ----
@@ -166,6 +174,9 @@ void pdf_close(Pdf *p) {
     if (!p) return;
     LOCK();
     close_textpage(p);
+    if (p->form_pageobj) { if (p->form) FORM_OnBeforeClosePage(p->form_pageobj, p->form); FPDF_ClosePage(p->form_pageobj); p->form_pageobj = NULL; }
+    if (p->form) { FPDFDOC_ExitFormFillEnvironment(p->form); p->form = NULL; }
+    free(p->ffi); p->ffi = NULL; p->form_type = 0; p->form_pageidx = -1;
     if (p->doc) { FPDF_CloseDocument(p->doc); p->doc = NULL; }
     UNLOCK();
     search_free(p);
@@ -235,6 +246,8 @@ int pdf_open(Pdf *p, const char *path, const char *password) {
     LOCK(); cache_meta(p); UNLOCK();
     p->error[0] = 0;
     p->dirty = false;
+    p->form_pageidx = -1;
+    pdf_form_init(p);
     return PDF_OK;
 }
 
@@ -698,4 +711,130 @@ bool pdf_save(Pdf *p, const char *out_path) {
     fclose(f);
     if (ok) p->dirty = false;
     return ok != 0;
+}
+
+// ---- AcroForm fill environment ----
+struct FFIBox { FPDF_FORMFILLINFO base; Pdf *pdf; };
+
+static void ffi_invalidate(FPDF_FORMFILLINFO *t, FPDF_PAGE pg, double l, double tp, double r, double b) { (void)t;(void)pg;(void)l;(void)tp;(void)r;(void)b; }
+static void ffi_outsel(FPDF_FORMFILLINFO *t, FPDF_PAGE pg, double l, double tp, double r, double b) { (void)t;(void)pg;(void)l;(void)tp;(void)r;(void)b; }
+static void ffi_setcursor(FPDF_FORMFILLINFO *t, int c) { (void)t;(void)c; }
+static int  ffi_settimer(FPDF_FORMFILLINFO *t, int e, TimerCallback cb) { (void)t;(void)e;(void)cb; return 0; }
+static void ffi_killtimer(FPDF_FORMFILLINFO *t, int id) { (void)t;(void)id; }
+static FPDF_SYSTEMTIME ffi_time(FPDF_FORMFILLINFO *t) { (void)t; FPDF_SYSTEMTIME s; memset(&s, 0, sizeof s); return s; }
+static void ffi_onchange(FPDF_FORMFILLINFO *t) { (void)t; }
+static FPDF_PAGE ffi_getpage(FPDF_FORMFILLINFO *t, FPDF_DOCUMENT d, int i) {
+    struct FFIBox *b = (struct FFIBox *)t;
+    if (b->pdf && b->pdf->form_pageobj && b->pdf->form_pageidx == i) return b->pdf->form_pageobj;
+    (void)d; return NULL;
+}
+static FPDF_PAGE ffi_getcurpage(FPDF_FORMFILLINFO *t, FPDF_DOCUMENT d) { struct FFIBox *b = (struct FFIBox *)t; (void)d; return b->pdf ? b->pdf->form_pageobj : NULL; }
+static int  ffi_getrotation(FPDF_FORMFILLINFO *t, FPDF_PAGE pg) { (void)t;(void)pg; return 0; }
+static void ffi_execaction(FPDF_FORMFILLINFO *t, FPDF_BYTESTRING a) { (void)t;(void)a; }
+static void ffi_settextfocus(FPDF_FORMFILLINFO *t, FPDF_WIDESTRING v, FPDF_DWORD vl, FPDF_BOOL f) { (void)t;(void)v;(void)vl;(void)f; }
+static void ffi_dourl(FPDF_FORMFILLINFO *t, FPDF_BYTESTRING u) { (void)t;(void)u; }
+static void ffi_dogoto(FPDF_FORMFILLINFO *t, int i, int z, float *a, int n) { (void)t;(void)i;(void)z;(void)a;(void)n; }
+
+void pdf_form_init(Pdf *p) {
+    if (!p || !p->doc || p->form) return;
+    LOCK();
+    int ft = FPDF_GetFormType(p->doc);
+    if (ft != FORMTYPE_NONE) {
+        struct FFIBox *b = (struct FFIBox *)calloc(1, sizeof(struct FFIBox));
+        if (b) {
+            b->pdf = p;
+            b->base.version = 2;
+            b->base.FFI_Invalidate = ffi_invalidate;
+            b->base.FFI_OutputSelectedRect = ffi_outsel;
+            b->base.FFI_SetCursor = ffi_setcursor;
+            b->base.FFI_SetTimer = ffi_settimer;
+            b->base.FFI_KillTimer = ffi_killtimer;
+            b->base.FFI_GetLocalTime = ffi_time;
+            b->base.FFI_OnChange = ffi_onchange;
+            b->base.FFI_GetPage = ffi_getpage;
+            b->base.FFI_GetCurrentPage = ffi_getcurpage;
+            b->base.FFI_GetRotation = ffi_getrotation;
+            b->base.FFI_ExecuteNamedAction = ffi_execaction;
+            b->base.FFI_SetTextFieldFocus = ffi_settextfocus;
+            b->base.FFI_DoURIAction = ffi_dourl;
+            b->base.FFI_DoGoToAction = ffi_dogoto;
+            p->form = FPDFDOC_InitFormFillEnvironment(p->doc, &b->base);
+            if (p->form) {
+                p->ffi = b; p->form_type = ft;
+                FPDF_SetFormFieldHighlightColor(p->form, 0, 0x3366CC);
+                FPDF_SetFormFieldHighlightAlpha(p->form, 45);
+                FORM_DoDocumentJSAction(p->form);
+                FORM_DoDocumentOpenAction(p->form);
+            } else free(b);
+        }
+    }
+    UNLOCK();
+}
+
+bool pdf_has_forms(Pdf *p) { return p && p->form_type != FORMTYPE_NONE; }
+
+// CALLER HOLDS THE LOCK. Loads the interaction page with FORM_OnAfterLoadPage.
+static void ensure_form_page(Pdf *p, int page) {
+    if (!p->form) return;
+    if (p->form_pageobj && p->form_pageidx == page) return;
+    if (p->form_pageobj) { FORM_OnBeforeClosePage(p->form_pageobj, p->form); FPDF_ClosePage(p->form_pageobj); p->form_pageobj = NULL; }
+    p->form_pageobj = FPDF_LoadPage(p->doc, page);
+    if (p->form_pageobj) { FORM_OnAfterLoadPage(p->form_pageobj, p->form); p->form_pageidx = page; }
+}
+
+int pdf_form_field_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy, char *value_out, int valcap) {
+    if (value_out && valcap) value_out[0] = 0;
+    if (!p || !p->form) return PDF_FIELD_NONE;
+    int kind = PDF_FIELD_NONE;
+    LOCK();
+    ensure_form_page(p, page);
+    if (p->form_pageobj) {
+        double px, py; FPDF_DeviceToPage(p->form_pageobj, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        FS_POINTF pt = { (float)px, (float)py };
+        FPDF_ANNOTATION an = FPDFAnnot_GetFormFieldAtPoint(p->form, p->form_pageobj, &pt);
+        if (an) {
+            int ft = FPDFAnnot_GetFormFieldType(p->form, an);
+            if (ft == FPDF_FORMFIELD_TEXTFIELD || ft == FPDF_FORMFIELD_COMBOBOX) {
+                kind = PDF_FIELD_TEXT;
+                if (value_out && valcap) {
+                    unsigned short buf[1024];
+                    unsigned long n = FPDFAnnot_GetFormFieldValue(p->form, an, buf, sizeof buf);
+                    if (n > 2) utf16le_to_utf8(buf, value_out, valcap);
+                }
+            } else if (ft == FPDF_FORMFIELD_CHECKBOX || ft == FPDF_FORMFIELD_RADIOBUTTON ||
+                       ft == FPDF_FORMFIELD_PUSHBUTTON || ft == FPDF_FORMFIELD_LISTBOX) {
+                kind = PDF_FIELD_BUTTON;
+            }
+            FPDFPage_CloseAnnot(an);
+        }
+    }
+    UNLOCK();
+    return kind;
+}
+
+void pdf_form_click(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy) {
+    if (!p || !p->form) return;
+    LOCK();
+    ensure_form_page(p, page);
+    if (p->form_pageobj) {
+        double px, py; FPDF_DeviceToPage(p->form_pageobj, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        FORM_OnLButtonDown(p->form, p->form_pageobj, 0, px, py);
+        FORM_OnLButtonUp(p->form, p->form_pageobj, 0, px, py);
+        p->dirty = true;
+    }
+    UNLOCK();
+}
+
+bool pdf_form_set_text(Pdf *p, const char *utf8) {
+    if (!p || !p->form || !p->form_pageobj) return false;
+    unsigned short *w = utf8_to_utf16le(utf8 ? utf8 : "");
+    if (!w) return false;
+    LOCK();
+    FORM_SelectAllText(p->form, p->form_pageobj);
+    FORM_ReplaceSelection(p->form, p->form_pageobj, w);
+    FORM_ForceToKillFocus(p->form);
+    p->dirty = true;
+    UNLOCK();
+    free(w);
+    return true;
 }
