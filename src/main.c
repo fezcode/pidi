@@ -213,8 +213,11 @@ static bool g_resizing; static int g_resize_edge; static float g_fixed_right, g_
 static bool g_moving; static Vector2 g_move_grab;
 static bool g_aot;
 
-// quit / unsaved-changes confirmation
-static bool g_quit, g_quit_confirm, g_close_btn, g_prev_sc;
+// unsaved-changes confirmation (before quitting OR opening another file)
+enum { CONFIRM_QUIT = 0, CONFIRM_OPEN = 1 };
+static bool g_quit, g_confirm, g_close_btn, g_prev_sc;
+static int  g_confirm_action;
+static char g_pending_path[1024];
 
 // canvas drag-to-pan
 static bool g_panning; static Vector2 g_pan_last; static bool g_press_in_canvas; static Vector2 g_press_pos;
@@ -288,13 +291,31 @@ static bool open_path(const char *path, const char *password) {
     return true;
 }
 
+// Open `path`, but if the current document has unsaved edits, ask first.
+static void request_open(const char *path) {
+    if (!path || !*path) return;
+    if (g_have_doc && pdf_is_dirty(P)) {
+        g_confirm = true; g_confirm_action = CONFIRM_OPEN;
+        snprintf(g_pending_path, sizeof g_pending_path, "%s", path);
+    } else open_path(path, NULL);
+}
+
+// Resolve the confirm modal. choice: 0 = save, 1 = discard, 2 = cancel.
+static void confirm_do(int choice) {
+    if (choice == 2) { g_confirm = false; return; }
+    if (choice == 0 && !pdf_save(P, g_file)) { osd("Save failed"); return; }  // keep modal on failure
+    if (choice == 0) osd("Saved");
+    if (g_confirm_action == CONFIRM_QUIT) { g_quit = true; }
+    else { g_confirm = false; open_path(g_pending_path, NULL); }
+}
+
 static char g_pick[1024];
 static void pick_cb(const char *path, void *ud) { (void)ud; if (!g_pick[0]) snprintf(g_pick, sizeof g_pick, "%s", path); }
 
 static void open_dialog(void) {
     // single open for now (first file wins); multi-doc tabs come later
     g_pick[0] = 0;
-    if (os_open_pdf_files(pick_cb, NULL) > 0 && g_pick[0]) open_path(g_pick, NULL);
+    if (os_open_pdf_files(pick_cb, NULL) > 0 && g_pick[0]) request_open(g_pick);
 }
 
 // ---------- fullscreen / maximize (borderless, as in tivi) ----------
@@ -457,7 +478,7 @@ int main(int argc, char **argv) {
       if (tp) { if (!strcmp(tp, "outline")) g_panel = PANEL_OUTLINE; else if (!strcmp(tp, "thumbs")) g_panel = PANEL_THUMBS; else if (!strcmp(tp, "settings")) g_panel = PANEL_SETTINGS; } }
     { const char *tc = getenv("PIDI_CTX");
       if (tc && g_have_doc) { g_sel_page = 0; g_sel_a = 70; g_sel_b = 210; g_has_sel = true; g_ctx = true; g_ctx_kind = 0; g_ctx_x = 360; g_ctx_y = 300; } }
-    if (getenv("PIDI_QC")) g_quit_confirm = true;
+    { const char *qc = getenv("PIDI_QC"); if (qc) { g_confirm = true; g_confirm_action = !strcmp(qc, "open") ? CONFIRM_OPEN : CONFIRM_QUIT; } }
 
     while (!g_quit) {
         double now = GetTime();
@@ -467,13 +488,13 @@ int main(int argc, char **argv) {
 
         // ---- forwarded files from a 2nd launch ----
         { char fwd[2048];
-          while (singleinst_poll_file(fwd, sizeof fwd)) open_path(fwd, NULL);
+          while (singleinst_poll_file(fwd, sizeof fwd)) request_open(fwd);
           if (singleinst_poll_focus()) os_focus_window(hwnd); }
 
         // ---- drag & drop ----
         if (IsFileDropped()) {
             FilePathList d = LoadDroppedFiles();
-            if (d.count > 0) open_path(d.paths[0], NULL);
+            if (d.count > 0) request_open(d.paths[0]);
             UnloadDroppedFiles(d);
         }
 
@@ -566,9 +587,9 @@ int main(int argc, char **argv) {
         }
 
         // ---- modal: quit-confirm / password / goto consume keys first ----
-        if (g_quit_confirm) {
-            if (IsKeyPressed(KEY_ENTER)) { if (pdf_save(P, g_file)) g_quit = true; else osd("Save failed"); }
-            if (IsKeyPressed(KEY_ESCAPE)) g_quit_confirm = false;
+        if (g_confirm) {
+            if (IsKeyPressed(KEY_ENTER)) confirm_do(0);
+            if (IsKeyPressed(KEY_ESCAPE)) confirm_do(2);
         } else if (g_pw_active) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_pw_buf); if (ch >= 32 && n < (int)sizeof g_pw_buf - 1) { g_pw_buf[n] = (char)ch; g_pw_buf[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_pw_buf); if (n) g_pw_buf[n - 1] = 0; }
@@ -642,7 +663,7 @@ int main(int argc, char **argv) {
 
         // ---- clicks on chrome ----
         bool consumed = false;
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_resizing && !g_moving && !g_pw_active && !g_quit_confirm) {
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_resizing && !g_moving && !g_pw_active && !g_confirm) {
             if (CheckCollisionPointRec(mp, closeR)) { g_close_btn = true; consumed = true; }
             else if (CheckCollisionPointRec(mp, minR)) { MinimizeWindow(); consumed = true; }
             else if (CheckCollisionPointRec(mp, maxR)) { toggle_maximize(); consumed = true; }
@@ -665,21 +686,21 @@ int main(int argc, char **argv) {
             else if (CheckCollisionPointRec(mp, fullR)) { toggle_fullscreen(); consumed = true; }
         }
         // tool buttons (separate block so it doesn't break the else-if chain above)
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !consumed && !g_resizing && !g_moving && !g_pw_active && !g_quit_confirm) {
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !consumed && !g_resizing && !g_moving && !g_pw_active && !g_confirm) {
             for (int ti = 0; ti < 5; ti++) if (CheckCollisionPointRec(mp, toolBtns[ti])) { g_tool = ti; const char *tn[5] = { "Select", "Hand", "Highlight", "Pen", "Note" }; osd("%s tool", tn[ti]); consumed = true; break; }
         }
 
         // ---- unsaved-changes confirmation modal ----
         Rectangle qcSaveR = { 0 }, qcDontR = { 0 }, qcCancR = { 0 };
-        if (g_quit_confirm) {
+        if (g_confirm) {
             float mwid = 470, mhh = 184, mx = (W - mwid) / 2, myy = (H - mhh) / 2, bh3 = 34, byy3 = myy + mhh - bh3 - 18;
             qcSaveR = (Rectangle){ mx + mwid - 18 - 100, byy3, 100, bh3 };
             qcDontR = (Rectangle){ qcSaveR.x - 10 - 120, byy3, 120, bh3 };
             qcCancR = (Rectangle){ qcDontR.x - 10 - 90, byy3, 90, bh3 };
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                if (CheckCollisionPointRec(mp, qcSaveR)) { if (pdf_save(P, g_file)) g_quit = true; else osd("Save failed"); }
-                else if (CheckCollisionPointRec(mp, qcDontR)) g_quit = true;
-                else if (CheckCollisionPointRec(mp, qcCancR)) g_quit_confirm = false;
+                if (CheckCollisionPointRec(mp, qcSaveR)) confirm_do(0);
+                else if (CheckCollisionPointRec(mp, qcDontR)) confirm_do(1);
+                else if (CheckCollisionPointRec(mp, qcCancR)) confirm_do(2);
                 consumed = true;
             }
         }
@@ -688,7 +709,7 @@ int main(int argc, char **argv) {
         { bool sc = WindowShouldClose();
           bool osEdge = sc && !g_prev_sc; g_prev_sc = sc;
           bool altf4 = IsKeyPressed(KEY_F4) && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT));
-          if ((g_close_btn || osEdge || altf4) && !g_quit_confirm) { if (g_have_doc && pdf_is_dirty(P)) g_quit_confirm = true; else g_quit = true; }
+          if ((g_close_btn || osEdge || altf4) && !g_confirm) { if (g_have_doc && pdf_is_dirty(P)) { g_confirm = true; g_confirm_action = CONFIRM_QUIT; } else g_quit = true; }
           g_close_btn = false; }
 
         // ---- context menu interaction (open menu eats clicks) ----
@@ -713,7 +734,7 @@ int main(int argc, char **argv) {
                 g_ctx = false; consumed = true;
             }
         }
-        if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && over_canvas && g_have_doc && !g_ctx && !g_quit_confirm) {
+        if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && over_canvas && g_have_doc && !g_ctx && !g_confirm) {
             if (g_has_sel) { g_ctx = true; g_ctx_kind = 0; g_ctx_x = mp.x; g_ctx_y = mp.y; }
             else {
                 Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
@@ -729,7 +750,7 @@ int main(int argc, char **argv) {
 
         // ---- canvas left press (select / highlight / ink / note / pan / link) ----
         bool text_tool = (g_tool == TOOL_SELECT || g_tool == TOOL_HIGHLIGHT);
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && over_canvas && !consumed && g_have_doc && !g_ctx && !g_quit_confirm) {
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && over_canvas && !consumed && g_have_doc && !g_ctx && !g_confirm) {
             g_press_in_canvas = true; g_press_pos = mp; g_pan_last = mp; g_panning = false; g_selecting = false; g_has_sel = false; g_inking = false;
             Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
             if (text_tool && pg >= 0) {
@@ -1132,14 +1153,15 @@ int main(int argc, char **argv) {
         }
 
         // ---- unsaved-changes modal ----
-        if (g_quit_confirm) {
+        if (g_confirm) {
             DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
             float mwid = 470, mhh = 184, mx = (W - mwid) / 2, myy = (H - mhh) / 2;
             DrawRectangleRounded((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, PANELC);
             DrawRectangleRoundedLines((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, alpha(ACCENT, 100));
             DrawTextEx(fUI, "Unsaved changes", (Vector2){ mx + 26, myy + 24 }, 24, 0.3f, TXT);
-            char msg[700]; snprintf(msg, sizeof msg, "Save changes to \"%s\" before closing?", GetFileName(g_file));
-            draw_fit(fSmall, msg, (Vector2){ mx + 26, myy + 64 }, 17, 0.2f, MUT, mwid - 52);
+            const char *q = (g_confirm_action == CONFIRM_OPEN) ? "Save changes before opening another file?" : "Save changes before closing?";
+            draw_fit(fSmall, q, (Vector2){ mx + 26, myy + 60 }, 16, 0.2f, MUT, mwid - 52);
+            draw_fit(fSmall, GetFileName(g_file), (Vector2){ mx + 26, myy + 86 }, 16, 0.2f, alpha(TXT, 210), mwid - 52);
             bool hs = CheckCollisionPointRec(mp, qcSaveR), hd = CheckCollisionPointRec(mp, qcDontR), hc = CheckCollisionPointRec(mp, qcCancR);
             Color warn = { 235, 110, 90, 255 };
             DrawRectangleRounded(qcSaveR, 0.4f, 8, hs ? ACCENT : alpha(ACCENT, 185));
@@ -1151,7 +1173,6 @@ int main(int argc, char **argv) {
             DrawRectangleRoundedLines(qcCancR, 0.4f, 8, hc ? ACCENT : alpha(MUT, 130));
             Vector2 mc = MeasureTextEx(fSmall, "Cancel", 16, 0.2f);
             DrawTextEx(fSmall, "Cancel", (Vector2){ qcCancR.x + (qcCancR.width - mc.x) / 2, qcCancR.y + 9 }, 16, 0.2f, hc ? ACCENT : TXT);
-            DrawTextEx(fSmall, "Enter = save     Esc = cancel", (Vector2){ mx + 26, myy + mhh - 54 }, 13, 0.2f, alpha(MUT, 170));
         }
 
         EndDrawing();
