@@ -53,6 +53,10 @@ struct Pdf {
 
     bool  dirty;              // unsaved annotation edits
 
+    // undo stack: page index of each created annotation (LIFO)
+    int  *undo_pages;
+    int   undo_n, undo_cap;
+
     // AcroForm fill environment
     FPDF_FORMHANDLE form;
     int             form_type;          // FORMTYPE_* (0 = none)
@@ -158,6 +162,32 @@ static void search_free(Pdf *p) {
     p->s_cursor = 0;
 }
 
+static void undo_push(Pdf *p, int page) {
+    if (p->undo_n == p->undo_cap) {
+        int nc = p->undo_cap ? p->undo_cap * 2 : 64;
+        int *m = (int *)realloc(p->undo_pages, (size_t)nc * sizeof(int));
+        if (!m) return;
+        p->undo_pages = m; p->undo_cap = nc;
+    }
+    p->undo_pages[p->undo_n++] = page;
+}
+
+bool pdf_can_undo(Pdf *p) { return p && p->undo_n > 0; }
+
+int pdf_undo(Pdf *p) {
+    if (!p || !p->doc || p->undo_n == 0) return -1;
+    int page = p->undo_pages[--p->undo_n];
+    LOCK();
+    FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
+    if (pg) {
+        int n = FPDFPage_GetAnnotCount(pg);
+        if (n > 0) FPDFPage_RemoveAnnot(pg, n - 1);   // the most-recently appended annot
+        FPDF_ClosePage(pg);
+    }
+    UNLOCK();
+    return page;
+}
+
 // load (and cache) the text page for `page`. CALLER HOLDS THE LOCK. Returns tp or NULL.
 static FPDF_TEXTPAGE ensure_textpage(Pdf *p, int page) {
     if (p->tp && p->tp_page == page) return p->tp;
@@ -181,6 +211,7 @@ void pdf_close(Pdf *p) {
     UNLOCK();
     search_free(p);
     free_sizes(p);
+    p->undo_n = 0;
     p->page_count = 0;
     p->title[0] = 0;
     p->path[0] = 0;
@@ -190,6 +221,7 @@ void pdf_destroy(Pdf *p) {
     if (!p) return;
     pdf_close(p);
     free(p->data); p->data = NULL;
+    free(p->undo_pages); p->undo_pages = NULL;
     free(p);
 }
 
@@ -246,6 +278,7 @@ int pdf_open(Pdf *p, const char *path, const char *password) {
     LOCK(); cache_meta(p); UNLOCK();
     p->error[0] = 0;
     p->dirty = false;
+    p->undo_n = 0;
     p->form_pageidx = -1;
     pdf_form_init(p);
     return PDF_OK;
@@ -580,7 +613,7 @@ bool pdf_annot_markup(Pdf *p, int page, int a, int b, int markup, unsigned rgb) 
                 FS_RECTF rc = { (float)minl, (float)maxt, (float)maxr, (float)minb };
                 FPDFAnnot_SetRect(an, &rc);
                 FPDFPage_CloseAnnot(an);
-                p->dirty = true; ok = true;
+                p->dirty = true; ok = true; undo_push(p, page);
             }
         }
     }
@@ -611,7 +644,7 @@ bool pdf_annot_ink(Pdf *p, int page, const float *dev_xy, int npts,
             FS_RECTF rc = { (float)(minx - width), (float)(maxy + width), (float)(maxx + width), (float)(miny - width) };
             FPDFAnnot_SetRect(an, &rc);
             FPDFPage_CloseAnnot(an);
-            p->dirty = true; ok = true;
+            p->dirty = true; ok = true; undo_push(p, page);
         }
     }
     UNLOCK();
@@ -633,7 +666,7 @@ bool pdf_annot_note(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate
             unsigned short *w = utf8_to_utf16le(text ? text : "");
             if (w) { FPDFAnnot_SetStringValue(an, "Contents", w); free(w); }
             FPDFPage_CloseAnnot(an);
-            p->dirty = true; ok = true;
+            p->dirty = true; ok = true; undo_push(p, page);
         }
     }
     UNLOCK();
@@ -681,7 +714,7 @@ bool pdf_annot_delete(Pdf *p, int page, int index) {
     bool ok = false;
     LOCK();
     FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
-    if (pg) { ok = FPDFPage_RemoveAnnot(pg, index); if (ok) p->dirty = true; FPDF_ClosePage(pg); }
+    if (pg) { ok = FPDFPage_RemoveAnnot(pg, index); if (ok) { p->dirty = true; p->undo_n = 0; } FPDF_ClosePage(pg); }
     UNLOCK();
     return ok;
 }

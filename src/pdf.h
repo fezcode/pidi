@@ -109,6 +109,11 @@ bool pdf_annot_delete(Pdf *p, int page, int index);
 bool pdf_save(Pdf *p, const char *out_path);   // write full document (with edits)
 bool pdf_is_dirty(Pdf *p);                      // unsaved annotation changes?
 
+// Undo the most recent annotation creation (LIFO). Returns the affected page
+// index (so the caller can re-rasterise it), or -1 if there's nothing to undo.
+bool pdf_can_undo(Pdf *p);
+int  pdf_undo(Pdf *p);
+
 // ---- AcroForm filling (Phase D) ----
 enum { PDF_FIELD_NONE = 0, PDF_FIELD_TEXT = 1, PDF_FIELD_BUTTON = 2 };
 void pdf_form_init(Pdf *p);     // set up the form-fill environment (called on open)
