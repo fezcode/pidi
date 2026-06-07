@@ -69,6 +69,9 @@ typedef struct { float x, y, w, h; } PdfDRect;
 int  pdf_text_count(Pdf *p, int page);
 // nearest character index to a device point, or -1. (sx,sy,sw,sh,rotate) = page rect.
 int  pdf_text_index_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy);
+// like _at, but snaps to the closest character (never -1 if the page has text) —
+// used for dragging a selection across line gaps / margins.
+int  pdf_text_index_near(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy);
 // highlight rects (device space) covering char range [a,b]; returns count (<= cap).
 int  pdf_text_sel_rects(Pdf *p, int page, int a, int b,
                         int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap);
@@ -84,5 +87,24 @@ int  pdf_search_progress(Pdf *p);                 // pages scanned so far
 void pdf_search_clear(Pdf *p);
 // device-space highlight rects for match `i`; returns count (<= cap).
 int  pdf_search_match_rects(Pdf *p, int i, int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap);
+
+// ---- annotations (Phase C) ----
+enum { MARKUP_HIGHLIGHT = 0, MARKUP_UNDERLINE = 1, MARKUP_STRIKEOUT = 2 };
+
+// Text-markup annotation over char range [a,b] on `page`. rgb = 0xRRGGBB.
+bool pdf_annot_markup(Pdf *p, int page, int a, int b, int markup, unsigned rgb);
+// Freehand ink from device-space points (xy pairs). (sx..rotate) = page rect.
+bool pdf_annot_ink(Pdf *p, int page, const float *dev_xy, int npts,
+                   int sx, int sy, int sw, int sh, int rotate, unsigned rgb, float width);
+// Sticky note at a device point carrying `text` (UTF-8).
+bool pdf_annot_note(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate,
+                    int dx, int dy, const char *text);
+int  pdf_annot_count(Pdf *p, int page);
+// Hit-test an annotation at a device point; returns its index on the page or -1.
+int  pdf_annot_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy);
+bool pdf_annot_delete(Pdf *p, int page, int index);
+
+bool pdf_save(Pdf *p, const char *out_path);   // write full document (with edits)
+bool pdf_is_dirty(Pdf *p);                      // unsaved annotation changes?
 
 #endif

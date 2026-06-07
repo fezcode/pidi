@@ -30,4 +30,7 @@ Texture2D *raster_get(int page);
 // Drop every cached texture/buffer (e.g. on document close).
 void raster_clear(void);
 
+// Force `page` to re-render next request (e.g. after editing its annotations).
+void raster_invalidate(int page);
+
 #endif

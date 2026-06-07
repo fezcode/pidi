@@ -4,6 +4,8 @@
 #include "fpdf_doc.h"
 #include "fpdf_edit.h"
 #include "fpdf_text.h"
+#include "fpdf_annot.h"
+#include "fpdf_save.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +49,8 @@ struct Pdf {
     int   s_flags, s_cursor;  // flags = FPDF_MATCHCASE|WHOLEWORD; cursor = next page
     struct { int page, start, count; } *matches;
     int   match_n, match_cap;
+
+    bool  dirty;              // unsaved annotation edits
 };
 
 // ---- helpers ----
@@ -230,6 +234,7 @@ int pdf_open(Pdf *p, const char *path, const char *password) {
 
     LOCK(); cache_meta(p); UNLOCK();
     p->error[0] = 0;
+    p->dirty = false;
     return PDF_OK;
 }
 
@@ -502,4 +507,195 @@ int pdf_search_match_rects(Pdf *p, int i, int sx, int sy, int sw, int sh, int ro
     if (tp) m = rects_device(p, start, count, sx, sy, sw, sh, rotate, out, cap);
     UNLOCK();
     return m;
+}
+
+int pdf_text_index_near(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy) {
+    if (!p || !p->doc) return -1;
+    int idx = -1;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) {
+        double px = 0, py = 0;
+        FPDF_DeviceToPage(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        float ppw = (page >= 0 && page < p->page_count && p->pw) ? p->pw[page] : 612;
+        float pph = (page >= 0 && page < p->page_count && p->ph) ? p->ph[page] : 792;
+        idx = FPDFText_GetCharIndexAtPos(tp, px, py, 8.0 * (ppw / (sw > 0 ? sw : 1)), 8.0 * (pph / (sh > 0 ? sh : 1)));
+        if (idx < 0) {   // snap to the closest glyph
+            int n = FPDFText_CountChars(tp); double best = 1e30; int bi = -1;
+            for (int i = 0; i < n; i++) {
+                double l, r, b, t; FPDFText_GetCharBox(tp, i, &l, &r, &b, &t);
+                double cx = (l + r) * 0.5, cy = (t + b) * 0.5, dd = (cx - px) * (cx - px) + (cy - py) * (cy - py);
+                if (dd < best) { best = dd; bi = i; }
+            }
+            idx = bi;
+        }
+    }
+    UNLOCK();
+    return idx;
+}
+
+// ---- annotations ----
+bool pdf_is_dirty(Pdf *p) { return p && p->dirty; }
+
+bool pdf_annot_markup(Pdf *p, int page, int a, int b, int markup, unsigned rgb) {
+    if (!p || !p->doc) return false;
+    int start = a < b ? a : b, count = abs(a - b) + 1; if (start < 0) start = 0;
+    bool ok = false;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) {
+        int total = FPDFText_CountChars(tp);
+        if (start > total) start = total;
+        if (start + count > total) count = total - start;
+        int sub = markup == MARKUP_UNDERLINE ? FPDF_ANNOT_UNDERLINE : markup == MARKUP_STRIKEOUT ? FPDF_ANNOT_STRIKEOUT : FPDF_ANNOT_HIGHLIGHT;
+        int nr = count > 0 ? FPDFText_CountRects(tp, start, count) : 0;
+        if (nr > 0) {
+            FPDF_ANNOTATION an = FPDFPage_CreateAnnot(p->tp_pageobj, sub);
+            if (an) {
+                FPDFAnnot_SetColor(an, FPDFANNOT_COLORTYPE_Color, (rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, 255);
+                double minl = 1e30, minb = 1e30, maxr = -1e30, maxt = -1e30;
+                for (int i = 0; i < nr; i++) {
+                    double l, t, r, b2; FPDFText_GetRect(tp, i, &l, &t, &r, &b2);
+                    FS_QUADPOINTSF q = { (float)l, (float)t, (float)r, (float)t, (float)l, (float)b2, (float)r, (float)b2 };
+                    FPDFAnnot_AppendAttachmentPoints(an, &q);
+                    if (l < minl) minl = l; if (r > maxr) maxr = r; if (b2 < minb) minb = b2; if (t > maxt) maxt = t;
+                }
+                FS_RECTF rc = { (float)minl, (float)maxt, (float)maxr, (float)minb };
+                FPDFAnnot_SetRect(an, &rc);
+                FPDFPage_CloseAnnot(an);
+                p->dirty = true; ok = true;
+            }
+        }
+    }
+    UNLOCK();
+    return ok;
+}
+
+bool pdf_annot_ink(Pdf *p, int page, const float *dev_xy, int npts,
+                   int sx, int sy, int sw, int sh, int rotate, unsigned rgb, float width) {
+    if (!p || !p->doc || npts < 2 || !dev_xy) return false;
+    bool ok = false;
+    LOCK();
+    ensure_textpage(p, page);
+    if (p->tp_pageobj) {
+        FPDF_ANNOTATION an = FPDFPage_CreateAnnot(p->tp_pageobj, FPDF_ANNOT_INK);
+        if (an) {
+            FPDFAnnot_SetColor(an, FPDFANNOT_COLORTYPE_Color, (rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, 255);
+            FPDFAnnot_SetBorder(an, 0, 0, width);
+            FS_POINTF *pts = (FS_POINTF *)malloc(sizeof(FS_POINTF) * (size_t)npts);
+            double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+            for (int i = 0; i < npts; i++) {
+                double px, py; FPDF_DeviceToPage(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, (int)dev_xy[i * 2], (int)dev_xy[i * 2 + 1], &px, &py);
+                pts[i].x = (float)px; pts[i].y = (float)py;
+                if (px < minx) minx = px; if (px > maxx) maxx = px; if (py < miny) miny = py; if (py > maxy) maxy = py;
+            }
+            FPDFAnnot_AddInkStroke(an, pts, (size_t)npts);
+            free(pts);
+            FS_RECTF rc = { (float)(minx - width), (float)(maxy + width), (float)(maxx + width), (float)(miny - width) };
+            FPDFAnnot_SetRect(an, &rc);
+            FPDFPage_CloseAnnot(an);
+            p->dirty = true; ok = true;
+        }
+    }
+    UNLOCK();
+    return ok;
+}
+
+bool pdf_annot_note(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy, const char *text) {
+    if (!p || !p->doc) return false;
+    bool ok = false;
+    LOCK();
+    ensure_textpage(p, page);
+    if (p->tp_pageobj) {
+        double px, py; FPDF_DeviceToPage(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        FPDF_ANNOTATION an = FPDFPage_CreateAnnot(p->tp_pageobj, FPDF_ANNOT_TEXT);
+        if (an) {
+            FS_RECTF rc = { (float)px, (float)(py + 20), (float)(px + 20), (float)py };
+            FPDFAnnot_SetRect(an, &rc);
+            FPDFAnnot_SetColor(an, FPDFANNOT_COLORTYPE_Color, 230, 180, 60, 255);
+            unsigned short *w = utf8_to_utf16le(text ? text : "");
+            if (w) { FPDFAnnot_SetStringValue(an, "Contents", w); free(w); }
+            FPDFPage_CloseAnnot(an);
+            p->dirty = true; ok = true;
+        }
+    }
+    UNLOCK();
+    return ok;
+}
+
+int pdf_annot_count(Pdf *p, int page) {
+    if (!p || !p->doc) return 0;
+    LOCK();
+    FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
+    int n = pg ? FPDFPage_GetAnnotCount(pg) : 0;
+    if (pg) FPDF_ClosePage(pg);
+    UNLOCK();
+    return n;
+}
+
+int pdf_annot_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy) {
+    if (!p || !p->doc) return -1;
+    int found = -1;
+    LOCK();
+    FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
+    if (pg) {
+        double px, py; FPDF_DeviceToPage(pg, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        int n = FPDFPage_GetAnnotCount(pg);
+        for (int i = n - 1; i >= 0 && found < 0; i--) {
+            FPDF_ANNOTATION an = FPDFPage_GetAnnot(pg, i);
+            if (an) {
+                FS_RECTF rc;
+                if (FPDFAnnot_GetRect(an, &rc)) {
+                    double l = rc.left < rc.right ? rc.left : rc.right, r = rc.left < rc.right ? rc.right : rc.left;
+                    double b = rc.bottom < rc.top ? rc.bottom : rc.top, t = rc.bottom < rc.top ? rc.top : rc.bottom;
+                    if (px >= l && px <= r && py >= b && py <= t) found = i;
+                }
+                FPDFPage_CloseAnnot(an);
+            }
+        }
+        FPDF_ClosePage(pg);
+    }
+    UNLOCK();
+    return found;
+}
+
+bool pdf_annot_delete(Pdf *p, int page, int index) {
+    if (!p || !p->doc || index < 0) return false;
+    bool ok = false;
+    LOCK();
+    FPDF_PAGE pg = FPDF_LoadPage(p->doc, page);
+    if (pg) { ok = FPDFPage_RemoveAnnot(pg, index); if (ok) p->dirty = true; FPDF_ClosePage(pg); }
+    UNLOCK();
+    return ok;
+}
+
+// FPDF_FILEWRITE adapter that streams to a FILE*.
+typedef struct { FPDF_FILEWRITE base; FILE *f; } FileWriter;
+static int fw_write_block(FPDF_FILEWRITE *pThis, const void *data, unsigned long size) {
+    FileWriter *w = (FileWriter *)pThis;
+    return fwrite(data, 1, size, w->f) == size;
+}
+
+bool pdf_save(Pdf *p, const char *out_path) {
+    if (!p || !p->doc || !out_path) return false;
+#ifdef _WIN32
+    int wn = MultiByteToWideChar(CP_UTF8, 0, out_path, -1, NULL, 0);
+    if (wn <= 0) return false;
+    wchar_t *wp = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+    if (!wp) return false;
+    MultiByteToWideChar(CP_UTF8, 0, out_path, -1, wp, wn);
+    FILE *f = _wfopen(wp, L"wb");
+    free(wp);
+#else
+    FILE *f = fopen(out_path, "wb");
+#endif
+    if (!f) return false;
+    FileWriter w; memset(&w, 0, sizeof w);
+    w.base.version = 1; w.base.WriteBlock = fw_write_block; w.f = f;
+    LOCK();
+    FPDF_BOOL ok = FPDF_SaveAsCopy(p->doc, &w.base, FPDF_NO_INCREMENTAL);
+    UNLOCK();
+    fclose(f);
+    if (ok) p->dirty = false;
+    return ok != 0;
 }

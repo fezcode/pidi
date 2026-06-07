@@ -124,6 +124,30 @@ static void ic_full(float cx, float cy, float r, Color c) {
     DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r - k, cy + r }, IT, c);
     DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r, cy + r - k }, IT, c);
 }
+static void ic_ibeam(float cx, float cy, float r, Color c) {   // select tool (text caret)
+    DrawLineEx((Vector2){ cx, cy - r }, (Vector2){ cx, cy + r }, IT, c);
+    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy - r }, IT, c);
+    DrawLineEx((Vector2){ cx - r * 0.4f, cy + r }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
+}
+static void ic_hand(float cx, float cy, float r, Color c) {    // hand / pan tool
+    DrawRectangleRounded((Rectangle){ cx - r * 0.6f, cy - r * 0.1f, r * 1.2f, r * 1.0f }, 0.5f, 8, c);
+    for (int i = 0; i < 4; i++) DrawRectangleRounded((Rectangle){ cx - r * 0.6f + i * r * 0.38f, cy - r * 0.7f, r * 0.26f, r * 0.7f }, 0.7f, 4, c);
+    DrawRectangleRounded((Rectangle){ cx - r * 0.95f, cy - r * 0.1f, r * 0.3f, r * 0.7f }, 0.7f, 4, c); // thumb
+}
+static void ic_marker(float cx, float cy, float r, Color c) {  // highlighter
+    DrawRectangleRounded((Rectangle){ cx - r * 0.2f, cy - r, r * 0.8f, r * 1.3f }, 0.3f, 6, c);
+    DrawTriangle((Vector2){ cx - r * 0.2f, cy + r * 0.3f }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r * 0.55f }, c);
+    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r }, IT + 1.0f, alpha(c, 150));
+}
+static void ic_pen(float cx, float cy, float r, Color c) {     // ink / pen
+    DrawLineEx((Vector2){ cx - r * 0.8f, cy + r * 0.8f }, (Vector2){ cx + r * 0.6f, cy - r * 0.6f }, IT + 1.2f, c);
+    DrawTriangle((Vector2){ cx - r, cy + r }, (Vector2){ cx - r * 0.8f, cy + r * 0.3f }, (Vector2){ cx - r * 0.3f, cy + r }, c);
+}
+static void ic_note(float cx, float cy, float r, Color c) {    // sticky note
+    DrawRectangleRoundedLines((Rectangle){ cx - r, cy - r * 0.8f, r * 2, r * 1.6f }, 0.18f, 6, c);
+    DrawLineEx((Vector2){ cx - r * 0.5f, cy - r * 0.2f }, (Vector2){ cx + r * 0.5f, cy - r * 0.2f }, IT, c);
+    DrawLineEx((Vector2){ cx - r * 0.5f, cy + r * 0.25f }, (Vector2){ cx + r * 0.2f, cy + r * 0.25f }, IT, c);
+}
 
 // ---------- global state ----------
 static Pdf   *P;
@@ -150,9 +174,23 @@ static bool g_goto_active; static char g_goto_buf[16];
 static bool g_pw_active; static char g_pw_buf[128]; static char g_pw_path[1024];
 
 // tools + text selection
-enum { TOOL_SELECT = 0, TOOL_HAND = 1 };
+enum { TOOL_SELECT = 0, TOOL_HAND = 1, TOOL_HIGHLIGHT = 2, TOOL_INK = 3, TOOL_NOTE = 4 };
 static int  g_tool = TOOL_SELECT;
 static bool g_selecting, g_has_sel; static int g_sel_page, g_sel_a, g_sel_b;
+static unsigned g_markup_rgb = 0xFFE03C;   // highlighter yellow
+static unsigned g_ink_rgb    = 0xE0402A;   // red pen
+
+// freehand ink in progress
+#define INK_MAX 4096
+static bool  g_inking; static int g_ink_page, g_ink_n; static float g_ink_pts[INK_MAX * 2];
+
+// sticky-note text entry
+static bool g_noteinput; static char g_note_buf[256]; static int g_note_page, g_note_dx, g_note_dy;
+static float g_note_sx, g_note_sy, g_note_sw, g_note_sh;
+
+// context menu
+static bool  g_ctx; static float g_ctx_x, g_ctx_y; static int g_ctx_kind; // 0 = selection, 1 = annotation
+static int   g_ctx_apage = -1, g_ctx_aidx = -1;
 
 // search
 static bool g_search_focus, g_searching; static char g_search_query[256];
@@ -396,6 +434,8 @@ int main(int argc, char **argv) {
       if (tq && tq[0] && g_have_doc) { snprintf(g_search_query, sizeof g_search_query, "%s", tq); g_panel = PANEL_SEARCH; run_search(); } }
     { const char *tp = getenv("PIDI_PANEL");
       if (tp) { if (!strcmp(tp, "outline")) g_panel = PANEL_OUTLINE; else if (!strcmp(tp, "thumbs")) g_panel = PANEL_THUMBS; else if (!strcmp(tp, "settings")) g_panel = PANEL_SETTINGS; } }
+    { const char *tc = getenv("PIDI_CTX");
+      if (tc && g_have_doc) { g_sel_page = 0; g_sel_a = 70; g_sel_b = 210; g_has_sel = true; g_ctx = true; g_ctx_kind = 0; g_ctx_x = 360; g_ctx_y = 300; } }
 
     while (!WindowShouldClose()) {
         double now = GetTime();
@@ -448,8 +488,14 @@ int main(int argc, char **argv) {
         Rectangle srchR = { bx, by - 16, BS, BS }; bx -= GAPB;
         Rectangle thmR  = { bx, by - 16, BS, BS }; bx -= GAPB;
         Rectangle outR  = { bx, by - 16, BS, BS };
-        Rectangle modeR = { 480, by - 16, 70, 32 };    // layout-mode toggle
-        Rectangle toolR = { 558, by - 16, 70, 32 };     // select/hand tool toggle
+        float tbx = 476;
+        Rectangle selR  = { tbx, by - 16, 30, 32 }; tbx += 34;
+        Rectangle handR = { tbx, by - 16, 30, 32 }; tbx += 34;
+        Rectangle hlR   = { tbx, by - 16, 30, 32 }; tbx += 34;
+        Rectangle inkR  = { tbx, by - 16, 30, 32 }; tbx += 34;
+        Rectangle noteRb = { tbx, by - 16, 30, 32 }; tbx += 40;
+        Rectangle modeR = { tbx, by - 16, 64, 32 };     // layout-mode toggle
+        Rectangle toolBtns[5] = { selR, handR, hlR, inkR, noteRb };
 
         bool over_canvas = mp.y > TBH && mp.y < H - BBH && mp.x < W - panelW;
         view_layout(&V, canvasW, canvasH);
@@ -507,6 +553,14 @@ int main(int argc, char **argv) {
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_goto_buf); if (n) g_goto_buf[n - 1] = 0; }
             if (IsKeyPressed(KEY_ENTER)) { if (g_goto_buf[0]) { int pg = atoi(g_goto_buf) - 1; view_goto_page(&V, pg); } g_goto_active = false; }
             if (IsKeyPressed(KEY_ESCAPE)) g_goto_active = false;
+        } else if (g_noteinput) {
+            int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_note_buf); if (ch >= 32 && n < (int)sizeof g_note_buf - 1) { g_note_buf[n] = (char)ch; g_note_buf[n + 1] = 0; } }
+            if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_note_buf); if (n) g_note_buf[n - 1] = 0; }
+            if (IsKeyPressed(KEY_ENTER)) {
+                if (pdf_annot_note(P, g_note_page, (int)g_note_sx, (int)g_note_sy, (int)g_note_sw, (int)g_note_sh, V.rotate, g_note_dx, g_note_dy, g_note_buf)) { raster_invalidate(g_note_page); osd("Note added"); }
+                g_noteinput = false;
+            }
+            if (IsKeyPressed(KEY_ESCAPE)) g_noteinput = false;
         } else if (g_search_focus) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_search_query); if (ch >= 32 && n < (int)sizeof g_search_query - 1) { g_search_query[n] = (char)ch; g_search_query[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_search_query); if (n) g_search_query[n - 1] = 0; }
@@ -519,7 +573,9 @@ int main(int argc, char **argv) {
             if (ctrl && IsKeyPressed(KEY_F)) { g_panel = PANEL_SEARCH; g_search_focus = true; }
             if (ctrl && IsKeyPressed(KEY_C)) copy_selection();
             if (IsKeyPressed(KEY_F3)) search_goto(IsKeyDown(KEY_LEFT_SHIFT) ? -1 : 1);
-            if (IsKeyPressed(KEY_H)) { g_tool = g_tool == TOOL_HAND ? TOOL_SELECT : TOOL_HAND; osd(g_tool == TOOL_HAND ? "Hand tool" : "Select tool"); }
+            if (IsKeyPressed(KEY_V)) { g_tool = TOOL_SELECT; osd("Select tool"); }
+            if (IsKeyPressed(KEY_H)) { g_tool = TOOL_HAND; osd("Hand tool"); }
+            if (g_have_doc && ctrl && IsKeyPressed(KEY_S)) { if (IsKeyDown(KEY_LEFT_SHIFT)) { char out[1024]; if (os_save_pdf_file(GetFileName(g_file), out, sizeof out) && pdf_save(P, out)) osd("Saved a copy"); } else { if (pdf_save(P, g_file)) osd("Saved"); else osd("Save failed"); } }
             if (ctrl && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)))      { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
             if (ctrl && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
             if (ctrl && IsKeyPressed(KEY_ZERO)) { view_set_fit(&V, FIT_PAGE);  osd("Fit page"); }
@@ -536,7 +592,7 @@ int main(int argc, char **argv) {
             if (IsKeyDown(KEY_DOWN))  view_scroll_by(&V, 0,  900 * GetFrameTime());
             if (IsKeyDown(KEY_UP))    view_scroll_by(&V, 0, -900 * GetFrameTime());
             if (IsKeyPressed(KEY_SPACE)) view_scroll_by(&V, 0, canvasH * 0.9f);
-            if (IsKeyPressed(KEY_ESCAPE)) { if (g_panel != PANEL_NONE) g_panel = PANEL_NONE; else if (g_fullscreen) toggle_fullscreen(); }
+            if (IsKeyPressed(KEY_ESCAPE)) { if (g_ctx) g_ctx = false; else if (g_panel != PANEL_NONE) g_panel = PANEL_NONE; else if (g_fullscreen) toggle_fullscreen(); }
         }
 
         // ---- mouse wheel: scroll, or Ctrl+wheel = zoom-to-cursor ----
@@ -568,12 +624,46 @@ int main(int argc, char **argv) {
             else if (CheckCollisionPointRec(mp, fpR))   { view_set_fit(&V, FIT_PAGE); osd("Fit page"); consumed = true; }
             else if (CheckCollisionPointRec(mp, rotR))  { view_set_rotate(&V, (V.rotate + 1) & 3); osd("Rotated"); consumed = true; }
             else if (CheckCollisionPointRec(mp, modeR)) { view_set_mode(&V, (V.mode + 1) % 3); CFG.layout_mode = V.mode; osd(V.mode == 0 ? "Single page" : V.mode == 1 ? "Continuous" : "Two-up"); consumed = true; }
-            else if (CheckCollisionPointRec(mp, toolR)) { g_tool = g_tool == TOOL_HAND ? TOOL_SELECT : TOOL_HAND; osd(g_tool == TOOL_HAND ? "Hand tool" : "Select tool"); consumed = true; }
             else if (CheckCollisionPointRec(mp, outR))  { g_panel = (g_panel == PANEL_OUTLINE) ? PANEL_NONE : PANEL_OUTLINE; consumed = true; }
             else if (CheckCollisionPointRec(mp, thmR))  { g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS; consumed = true; }
             else if (CheckCollisionPointRec(mp, srchR)) { g_panel = (g_panel == PANEL_SEARCH) ? PANEL_NONE : PANEL_SEARCH; consumed = true; }
             else if (CheckCollisionPointRec(mp, setR))  { g_panel = (g_panel == PANEL_SETTINGS) ? PANEL_NONE : PANEL_SETTINGS; consumed = true; }
             else if (CheckCollisionPointRec(mp, fullR)) { toggle_fullscreen(); consumed = true; }
+        }
+        // tool buttons (separate block so it doesn't break the else-if chain above)
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !consumed && !g_resizing && !g_moving && !g_pw_active) {
+            for (int ti = 0; ti < 5; ti++) if (CheckCollisionPointRec(mp, toolBtns[ti])) { g_tool = ti; const char *tn[5] = { "Select", "Hand", "Highlight", "Pen", "Note" }; osd("%s tool", tn[ti]); consumed = true; break; }
+        }
+
+        // ---- context menu interaction (open menu eats clicks) ----
+        if (g_ctx) {
+            int cn = (g_ctx_kind == 0) ? 5 : 1;
+            float CW = 204, RH = 30, CPAD = 6, chh = cn * RH + 2 * CPAD;
+            if (g_ctx_x + CW > W) g_ctx_x = W - CW - 4;
+            if (g_ctx_y + chh > H) g_ctx_y -= chh;
+            if (g_ctx_x < 4) g_ctx_x = 4; if (g_ctx_y < 4) g_ctx_y = 4;
+            Rectangle ctxR = { g_ctx_x, g_ctx_y, CW, chh };
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+                int hit = CheckCollisionPointRec(mp, ctxR) ? (int)((mp.y - (g_ctx_y + CPAD)) / RH) : -1;
+                if (hit >= 0 && hit < cn) {
+                    if (g_ctx_kind == 0) {
+                        if (hit == 0) copy_selection();
+                        else if (hit == 1) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(g_sel_page); osd("Highlighted"); g_has_sel = false; } }
+                        else if (hit == 2) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_UNDERLINE, 0x2E6BE0)) { raster_invalidate(g_sel_page); osd("Underlined"); g_has_sel = false; } }
+                        else if (hit == 3) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_STRIKEOUT, 0xD8402A)) { raster_invalidate(g_sel_page); osd("Struck out"); g_has_sel = false; } }
+                        else if (hit == 4) { char sel[4096]; if (pdf_text_extract(P, g_sel_page, g_sel_a, g_sel_b, sel, sizeof sel) > 0) { snprintf(g_search_query, sizeof g_search_query, "%s", sel); g_panel = PANEL_SEARCH; run_search(); } }
+                    } else if (hit == 0) { if (pdf_annot_delete(P, g_ctx_apage, g_ctx_aidx)) { raster_invalidate(g_ctx_apage); osd("Annotation deleted"); } }
+                }
+                g_ctx = false; consumed = true;
+            }
+        }
+        if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && over_canvas && g_have_doc && !g_ctx) {
+            if (g_has_sel) { g_ctx = true; g_ctx_kind = 0; g_ctx_x = mp.x; g_ctx_y = mp.y; }
+            else {
+                Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
+                if (pg >= 0) { int ai = pdf_annot_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y);
+                    if (ai >= 0) { g_ctx = true; g_ctx_kind = 1; g_ctx_apage = pg; g_ctx_aidx = ai; g_ctx_x = mp.x; g_ctx_y = mp.y; } }
+            }
         }
 
         // ---- middle-mouse pan (always available) ----
@@ -581,50 +671,63 @@ int main(int argc, char **argv) {
         if (IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)) g_mid_last = mp;
         if (IsMouseButtonDown(MOUSE_BUTTON_MIDDLE) && over_canvas) { view_scroll_by(&V, g_mid_last.x - mp.x, g_mid_last.y - mp.y); g_mid_last = mp; }
 
-        // ---- canvas left press: select text / pan / link ----
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && over_canvas && !consumed && g_have_doc) {
-            g_press_in_canvas = true; g_press_pos = mp; g_pan_last = mp; g_panning = false; g_selecting = false; g_has_sel = false;
+        // ---- canvas left press (select / highlight / ink / note / pan / link) ----
+        bool text_tool = (g_tool == TOOL_SELECT || g_tool == TOOL_HIGHLIGHT);
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && over_canvas && !consumed && g_have_doc && !g_ctx) {
+            g_press_in_canvas = true; g_press_pos = mp; g_pan_last = mp; g_panning = false; g_selecting = false; g_has_sel = false; g_inking = false;
             Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
-            if (g_tool == TOOL_SELECT && pg >= 0) {
-                int idx = pdf_text_index_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y);
+            if (text_tool && pg >= 0) {
+                int idx = pdf_text_index_near(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y);
                 if (idx >= 0) { g_selecting = true; g_sel_page = pg; g_sel_a = g_sel_b = idx; }
+            } else if (g_tool == TOOL_INK && pg >= 0) {
+                g_inking = true; g_ink_page = pg; g_ink_pts[0] = mp.x; g_ink_pts[1] = mp.y; g_ink_n = 1;
+            } else if (g_tool == TOOL_NOTE && pg >= 0) {
+                g_noteinput = true; g_note_buf[0] = 0; g_note_page = pg;
+                g_note_sx = pr.x; g_note_sy = pr.y; g_note_sw = pr.width; g_note_sh = pr.height;
+                g_note_dx = (int)mp.x; g_note_dy = (int)mp.y; g_press_in_canvas = false;
             }
         }
         if (g_press_in_canvas && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
-            bool moved = (fabsf(mp.x - g_press_pos.x) + fabsf(mp.y - g_press_pos.y)) > 5;
+            bool moved = (fabsf(mp.x - g_press_pos.x) + fabsf(mp.y - g_press_pos.y)) > 4;
             if (g_selecting) {
                 float sx, sy, sw, sh;
                 if (view_page_rect(&V, g_sel_page, &sx, &sy, &sw, &sh)) {
-                    int idx = pdf_text_index_at(P, g_sel_page, (int)(canvasX + sx), (int)(canvasY + sy), (int)sw, (int)sh, V.rotate, (int)mp.x, (int)mp.y);
-                    if (idx >= 0) { g_sel_b = idx; if (idx != g_sel_a) g_has_sel = true; }
+                    int idx = pdf_text_index_near(P, g_sel_page, (int)(canvasX + sx), (int)(canvasY + sy), (int)sw, (int)sh, V.rotate, (int)mp.x, (int)mp.y);
+                    if (idx >= 0 && idx != g_sel_a) { g_sel_b = idx; g_has_sel = true; }
                 }
                 SetMouseCursor(MOUSE_CURSOR_IBEAM);
-            } else {
+            } else if (g_inking) {
+                float lx = g_ink_pts[(g_ink_n - 1) * 2], ly = g_ink_pts[(g_ink_n - 1) * 2 + 1];
+                if (g_ink_n < INK_MAX && fabsf(mp.x - lx) + fabsf(mp.y - ly) > 1.5f) { g_ink_pts[g_ink_n * 2] = mp.x; g_ink_pts[g_ink_n * 2 + 1] = mp.y; g_ink_n++; }
+            } else if (g_tool == TOOL_HAND) {
                 if (!g_panning && moved) g_panning = true;
                 if (g_panning) { view_scroll_by(&V, g_pan_last.x - mp.x, g_pan_last.y - mp.y); g_pan_last = mp; SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL); }
             }
         }
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && g_press_in_canvas) {
-            if (!g_panning && !g_has_sel) {
+            if (g_selecting && g_has_sel && g_tool == TOOL_HIGHLIGHT) {
+                if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(g_sel_page); osd("Highlighted"); }
+                g_has_sel = false;
+            } else if (g_inking) {
+                if (g_ink_n >= 2) { float sx, sy, sw, sh; if (view_page_rect(&V, g_ink_page, &sx, &sy, &sw, &sh) && pdf_annot_ink(P, g_ink_page, g_ink_pts, g_ink_n, (int)(canvasX + sx), (int)(canvasY + sy), (int)sw, (int)sh, V.rotate, g_ink_rgb, 2.5f)) { raster_invalidate(g_ink_page); osd("Ink added"); } }
+                g_inking = false; g_ink_n = 0;
+            } else if (!g_panning && !g_has_sel && g_tool != TOOL_INK) {
                 Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
                 if (pg >= 0) {
                     if (now - last_click_t < 0.32) { toggle_fullscreen(); last_click_t = -1; }
-                    else {
-                        last_click_t = now;
-                        PdfLink lk;
-                        if (pdf_link_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, &lk) && lk.valid) {
-                            if (lk.is_uri) { os_open_url(lk.uri); osd("Opening link…"); }
-                            else if (lk.dest_page >= 0) view_goto_page(&V, lk.dest_page);
-                        }
-                    }
+                    else { last_click_t = now; PdfLink lk; if (pdf_link_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, &lk) && lk.valid) { if (lk.is_uri) { os_open_url(lk.uri); osd("Opening link…"); } else if (lk.dest_page >= 0) view_goto_page(&V, lk.dest_page); } }
                 }
             }
             g_press_in_canvas = false; g_panning = false; g_selecting = false;
         }
         // idle canvas cursor cue
         { bool near_edge = (mp.x <= 6 || mp.x >= W - 6 || mp.y <= 6 || mp.y >= H - 6);
-          if (over_canvas && !near_edge && !g_resizing && !g_panning && !g_moving && !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-              SetMouseCursor(g_tool == TOOL_HAND ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_IBEAM); }
+          if (over_canvas && !near_edge && !g_resizing && !g_panning && !g_moving && !IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+              int cur = MOUSE_CURSOR_IBEAM;
+              if (g_tool == TOOL_HAND) cur = MOUSE_CURSOR_POINTING_HAND;
+              else if (g_tool == TOOL_INK || g_tool == TOOL_NOTE) cur = MOUSE_CURSOR_CROSSHAIR;
+              SetMouseCursor(cur);
+          } }
 
         // ---- layout + raster requests ----
         view_layout(&V, canvasW, canvasH);
@@ -699,6 +802,11 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < nr; k++) DrawRectangleRec((Rectangle){ sr[k].x, sr[k].y, sr[k].w, sr[k].h }, (Color){ 80, 150, 235, 95 });
                 }
             }
+            // in-progress ink stroke
+            if (g_inking && g_ink_n >= 2) {
+                Color ic = { (unsigned char)((g_ink_rgb >> 16) & 0xff), (unsigned char)((g_ink_rgb >> 8) & 0xff), (unsigned char)(g_ink_rgb & 0xff), 255 };
+                for (int k = 1; k < g_ink_n; k++) DrawLineEx((Vector2){ g_ink_pts[(k - 1) * 2], g_ink_pts[(k - 1) * 2 + 1] }, (Vector2){ g_ink_pts[k * 2], g_ink_pts[k * 2 + 1] }, 2.5f, ic);
+            }
         }
         EndScissorMode();
 
@@ -706,7 +814,7 @@ int main(int argc, char **argv) {
         DrawRectangleGradientV(0, 0, W, (int)TBH + 18, alpha(BG1, 235), alpha(BG1, 0));
         DrawRectangle(0, 0, W, (int)TBH, alpha(BG1, 220));
         DrawTextEx(fUI, "pidi", (Vector2){ openR.x + 38, 11 }, 24, 1.5f, ACCENT);
-        if (g_have_doc) draw_fit(fSmall, pdf_title(P), (Vector2){ openR.x + 110, 15 }, 18, 0.2f, MUT, W * 0.5f);
+        if (g_have_doc) { char tt[600]; bool dty = pdf_is_dirty(P); snprintf(tt, sizeof tt, "%s%s", pdf_title(P), dty ? "  • unsaved" : ""); draw_fit(fSmall, tt, (Vector2){ openR.x + 110, 15 }, 18, 0.2f, dty ? alpha(ACCENT, 220) : MUT, W * 0.5f); }
         // open +
         Color co = CheckCollisionPointRec(mp, openR) ? TXT : MUT;
         DrawRing((Vector2){ openR.x + 13, openR.y + 13 }, 9, 11, 0, 360, 28, co);
@@ -755,12 +863,13 @@ int main(int argc, char **argv) {
             const char *mn = V.mode == 0 ? "1 page" : V.mode == 1 ? "scroll" : "2-up";
             Vector2 mm = MeasureTextEx(fSmall, mn, 15, 0.2f);
             DrawTextEx(fSmall, mn, (Vector2){ modeR.x + (modeR.width - mm.x) / 2, modeR.y + 8 }, 15, 0.2f, mh ? ACCENT : MUT);
-            // tool toggle
-            bool th = CheckCollisionPointRec(mp, toolR);
-            DrawRectangleRoundedLines(toolR, 0.4f, 8, th ? ACCENT : alpha(MUT, 120));
-            const char *tn = g_tool == TOOL_HAND ? "hand" : "select";
-            Vector2 tm = MeasureTextEx(fSmall, tn, 15, 0.2f);
-            DrawTextEx(fSmall, tn, (Vector2){ toolR.x + (toolR.width - tm.x) / 2, toolR.y + 8 }, 15, 0.2f, th ? ACCENT : MUT);
+            // tool buttons (select / hand / highlight / pen / note)
+            void (*ticons[5])(float, float, float, Color) = { ic_ibeam, ic_hand, ic_marker, ic_pen, ic_note };
+            for (int ti = 0; ti < 5; ti++) {
+                Rectangle tr2 = toolBtns[ti]; bool act = (g_tool == ti), hv = CheckCollisionPointRec(mp, tr2);
+                if (act) DrawRectangleRounded(tr2, 0.3f, 6, alpha(ACCENT, 40));
+                ticons[ti](tr2.x + 15, tr2.y + 16, 9, act ? ACCENT : (hv ? TXT : MUT));
+            }
         }
         ic_list(outR.x + 16, outR.y + 16, 9, g_panel == PANEL_OUTLINE ? ACCENT : (CheckCollisionPointRec(mp, outR) ? TXT : MUT));
         ic_grid(thmR.x + 16, thmR.y + 16, 9, g_panel == PANEL_THUMBS ? ACCENT : (CheckCollisionPointRec(mp, thmR) ? TXT : MUT));
@@ -892,6 +1001,39 @@ int main(int argc, char **argv) {
             DrawRectangleRounded((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, alpha(BG0, (unsigned char)(240 * k)));
             DrawRectangleRounded((Rectangle){ nx, ny + 8, 4, bh - 16 }, 1, 4, alpha(ACCENT, (unsigned char)(255 * k)));
             draw_fit(fSmall, g_note, (Vector2){ nx + 16, ny + (bh - mw.y) / 2 }, 17, 0.2f, alpha(TXT, (unsigned char)(255 * k)), bw - 28);
+        }
+
+        // ---- context menu ----
+        if (g_ctx) {
+            const char *selItems[5] = { "Copy", "Highlight", "Underline", "Strike out", "Search selection" };
+            const char *annItems[1] = { "Delete annotation" };
+            int cn = (g_ctx_kind == 0) ? 5 : 1;
+            const char **items = (g_ctx_kind == 0) ? selItems : annItems;
+            float CW = 204, RH = 30, CPAD = 6, chh = cn * RH + 2 * CPAD;
+            Rectangle ctxR = { g_ctx_x, g_ctx_y, CW, chh };
+            DrawRectangleRounded((Rectangle){ ctxR.x + 2, ctxR.y + 3, CW, chh }, 0.12f, 10, alpha(BLACK, 110));
+            DrawRectangleRounded(ctxR, 0.12f, 10, alpha(BG0, 250));
+            DrawRectangleRoundedLines(ctxR, 0.12f, 10, alpha(ACCENT, 90));
+            for (int i = 0; i < cn; i++) {
+                Rectangle row = { ctxR.x + 4, ctxR.y + CPAD + i * RH, CW - 8, RH };
+                bool hv = CheckCollisionPointRec(mp, row);
+                if (hv) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 16));
+                Color tc = (g_ctx_kind == 1) ? (Color){ 235, 110, 90, 255 } : (hv ? ACCENT : TXT);
+                DrawTextEx(fSmall, items[i], (Vector2){ row.x + 14, row.y + 7 }, 16, 0.2f, tc);
+            }
+        }
+
+        // ---- sticky-note entry ----
+        if (g_noteinput) {
+            float bw = 320, bh = 122, bx = clampf((float)g_note_dx, 8, W - bw - 8), byy = clampf((float)g_note_dy, TBH + 8, H - bh - 8);
+            DrawRectangleRounded((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, PANELC);
+            DrawRectangleRoundedLines((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, alpha(ACCENT, 110));
+            DrawTextEx(fUI, "Sticky note", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
+            Rectangle fld = { bx + 16, byy + 44, bw - 32, 34 };
+            DrawRectangleRounded(fld, 0.3f, 8, BG1);
+            char shown[300]; snprintf(shown, sizeof shown, "%s|", g_note_buf);
+            draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, fld.width - 16);
+            DrawTextEx(fSmall, "Enter = add     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
         }
 
         // ---- password modal ----

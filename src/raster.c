@@ -149,6 +149,19 @@ void raster_clear(void) {
 
 void raster_begin_frame(void) { s_clock++; }
 
+void raster_invalidate(int page) {
+    RLOCK();
+    int i = find_slot(page);
+    if (i >= 0 && !s_slots[i].rendering) {
+        // force a re-render: drop GPU + mark dims unmet
+        slot_drop_gpu(&s_slots[i]);
+        s_slots[i].have_w = s_slots[i].have_h = 0;
+        s_slots[i].tex_w = s_slots[i].tex_h = 0;
+        s_slots[i].needs_render = false;   // next raster_request will re-request
+    }
+    RUNLOCK();
+}
+
 void raster_request(Pdf *p, int page, int w, int h, int rotate, int priority) {
     if (page < 0 || w <= 0 || h <= 0) return;
     (void)p;
