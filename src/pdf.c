@@ -3,6 +3,7 @@
 #include "fpdfview.h"
 #include "fpdf_doc.h"
 #include "fpdf_edit.h"
+#include "fpdf_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,17 @@ struct Pdf {
     char         error[256];
     int          page_count;
     float       *pw, *ph;     // per-page size cache (points)
+
+    // cached loaded page + text page (for selection / search rect queries)
+    int           tp_page;    // -1 = none
+    FPDF_PAGE     tp_pageobj;
+    FPDF_TEXTPAGE tp;
+
+    // search state
+    unsigned short *q;        // UTF-16LE query (NUL-terminated)
+    int   s_flags, s_cursor;  // flags = FPDF_MATCHCASE|WHOLEWORD; cursor = next page
+    struct { int page, start, count; } *matches;
+    int   match_n, match_cap;
 };
 
 // ---- helpers ----
@@ -76,6 +88,24 @@ static void utf16le_to_utf8(const unsigned short *src, char *out, int cap) {
 #endif
 }
 
+// UTF-8 → UTF-16LE (malloc'd, NUL-terminated). Caller frees.
+static unsigned short *utf8_to_utf16le(const char *s) {
+#ifdef _WIN32
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    unsigned short *w = (unsigned short *)malloc((size_t)n * sizeof(unsigned short));
+    if (!w) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, (wchar_t *)w, n);
+    return w;
+#else
+    int n = (int)strlen(s);
+    unsigned short *w = (unsigned short *)malloc((size_t)(n + 1) * sizeof(unsigned short));
+    if (!w) return NULL;
+    for (int i = 0; i <= n; i++) w[i] = (unsigned char)s[i];
+    return w;
+#endif
+}
+
 static const char *base_name(const char *path) {
     const char *s = path, *b = path;
     for (; *s; s++) if (*s == '/' || *s == '\\') b = s + 1;
@@ -102,11 +132,39 @@ Pdf *pdf_create(void) {
 
 static void free_sizes(Pdf *p) { free(p->pw); free(p->ph); p->pw = p->ph = NULL; }
 
+// close the cached text page + page object. CALLER HOLDS THE LOCK.
+static void close_textpage(Pdf *p) {
+    if (p->tp) { FPDFText_ClosePage(p->tp); p->tp = NULL; }
+    if (p->tp_pageobj) { FPDF_ClosePage(p->tp_pageobj); p->tp_pageobj = NULL; }
+    p->tp_page = -1;
+}
+
+static void search_free(Pdf *p) {
+    free(p->q); p->q = NULL;
+    free(p->matches); p->matches = NULL;
+    p->match_n = p->match_cap = 0;
+    p->s_cursor = 0;
+}
+
+// load (and cache) the text page for `page`. CALLER HOLDS THE LOCK. Returns tp or NULL.
+static FPDF_TEXTPAGE ensure_textpage(Pdf *p, int page) {
+    if (p->tp && p->tp_page == page) return p->tp;
+    close_textpage(p);
+    if (page < 0 || page >= p->page_count) return NULL;
+    p->tp_pageobj = FPDF_LoadPage(p->doc, page);
+    if (!p->tp_pageobj) return NULL;
+    p->tp = FPDFText_LoadPage(p->tp_pageobj);
+    p->tp_page = page;
+    return p->tp;
+}
+
 void pdf_close(Pdf *p) {
     if (!p) return;
     LOCK();
+    close_textpage(p);
     if (p->doc) { FPDF_CloseDocument(p->doc); p->doc = NULL; }
     UNLOCK();
+    search_free(p);
     free_sizes(p);
     p->page_count = 0;
     p->title[0] = 0;
@@ -281,4 +339,167 @@ bool pdf_link_at(Pdf *p, int page,
     }
     UNLOCK();
     return found;
+}
+
+// ---- text selection ----
+// CALLER HOLDS THE LOCK; converts a char range to device-space rects.
+static int rects_device(Pdf *p, int start, int count,
+                        int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap) {
+    int nr = FPDFText_CountRects(p->tp, start, count), m = 0;
+    for (int i = 0; i < nr && m < cap; i++) {
+        double l, t, r, b; FPDFText_GetRect(p->tp, i, &l, &t, &r, &b);
+        int x0, y0, x1, y1;
+        FPDF_PageToDevice(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, l, t, &x0, &y0);
+        FPDF_PageToDevice(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, r, b, &x1, &y1);
+        out[m].x = (float)(x0 < x1 ? x0 : x1);
+        out[m].y = (float)(y0 < y1 ? y0 : y1);
+        out[m].w = (float)abs(x1 - x0);
+        out[m].h = (float)abs(y1 - y0);
+        m++;
+    }
+    return m;
+}
+
+int pdf_text_count(Pdf *p, int page) {
+    if (!p || !p->doc) return 0;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    int n = tp ? FPDFText_CountChars(tp) : 0;
+    UNLOCK();
+    return n;
+}
+
+int pdf_text_index_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy) {
+    if (!p || !p->doc) return -1;
+    int idx = -1;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) {
+        double px = 0, py = 0;
+        FPDF_DeviceToPage(p->tp_pageobj, sx, sy, sw, sh, rotate & 3, dx, dy, &px, &py);
+        float ppw = (page >= 0 && page < p->page_count && p->pw) ? p->pw[page] : 612;
+        float pph = (page >= 0 && page < p->page_count && p->ph) ? p->ph[page] : 792;
+        double tolx = 6.0 * (ppw / (sw > 0 ? sw : 1));
+        double toly = 6.0 * (pph / (sh > 0 ? sh : 1));
+        idx = FPDFText_GetCharIndexAtPos(tp, px, py, tolx, toly);
+    }
+    UNLOCK();
+    return idx;
+}
+
+int pdf_text_sel_rects(Pdf *p, int page, int a, int b,
+                       int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap) {
+    if (!p || !p->doc || !out || cap <= 0) return 0;
+    int start = a < b ? a : b, count = abs(a - b) + 1;
+    if (start < 0) start = 0;
+    int m = 0;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) {
+        int total = FPDFText_CountChars(tp);
+        if (start > total) start = total;
+        if (start + count > total) count = total - start;
+        if (count > 0) m = rects_device(p, start, count, sx, sy, sw, sh, rotate, out, cap);
+    }
+    UNLOCK();
+    return m;
+}
+
+int pdf_text_extract(Pdf *p, int page, int a, int b, char *out, int cap) {
+    if (!p || !p->doc || !out || cap <= 0) { if (out && cap) out[0] = 0; return 0; }
+    int start = a < b ? a : b, count = abs(a - b) + 1;
+    if (start < 0) start = 0;
+    out[0] = 0;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) {
+        int total = FPDFText_CountChars(tp);
+        if (start > total) start = total;
+        if (start + count > total) count = total - start;
+        if (count > 0) {
+            unsigned short *buf = (unsigned short *)malloc((size_t)(count + 1) * sizeof(unsigned short));
+            if (buf) {
+                FPDFText_GetText(tp, start, count, buf);
+                utf16le_to_utf8(buf, out, cap);
+                free(buf);
+            }
+        }
+    }
+    UNLOCK();
+    return (int)strlen(out);
+}
+
+// ---- full-text search ----
+void pdf_search_clear(Pdf *p) {
+    if (!p) return;
+    LOCK(); search_free(p); UNLOCK();
+}
+
+void pdf_search_set(Pdf *p, const char *query, bool match_case, bool whole_word) {
+    if (!p) return;
+    LOCK();
+    search_free(p);
+    if (query && query[0]) {
+        p->q = utf8_to_utf16le(query);
+        p->s_flags = (match_case ? FPDF_MATCHCASE : 0) | (whole_word ? FPDF_MATCHWHOLEWORD : 0);
+        p->s_cursor = 0;
+    }
+    UNLOCK();
+}
+
+static void match_push(Pdf *p, int page, int start, int count) {
+    if (p->match_n == p->match_cap) {
+        int nc = p->match_cap ? p->match_cap * 2 : 256;
+        void *m = realloc(p->matches, (size_t)nc * sizeof(*p->matches));
+        if (!m) return;
+        p->matches = m; p->match_cap = nc;
+    }
+    p->matches[p->match_n].page = page;
+    p->matches[p->match_n].start = start;
+    p->matches[p->match_n].count = count;
+    p->match_n++;
+}
+
+bool pdf_search_step(Pdf *p, int budget_pages) {
+    if (!p || !p->doc || !p->q || !p->q[0]) return true;
+    LOCK();
+    int done_pages = 0;
+    while (p->s_cursor < p->page_count && done_pages < budget_pages) {
+        FPDF_TEXTPAGE tp = ensure_textpage(p, p->s_cursor);
+        if (tp) {
+            FPDF_SCHHANDLE sh = FPDFText_FindStart(tp, p->q, (unsigned long)p->s_flags, 0);
+            while (FPDFText_FindNext(sh)) {
+                int idx = FPDFText_GetSchResultIndex(sh);
+                int cnt = FPDFText_GetSchCount(sh);
+                if (cnt > 0) match_push(p, p->s_cursor, idx, cnt);
+            }
+            FPDFText_FindClose(sh);
+        }
+        p->s_cursor++; done_pages++;
+    }
+    bool done = p->s_cursor >= p->page_count;
+    UNLOCK();
+    return done;
+}
+
+int pdf_search_count(Pdf *p) { return p ? p->match_n : 0; }
+int pdf_search_progress(Pdf *p) { return p ? p->s_cursor : 0; }
+
+bool pdf_search_get(Pdf *p, int i, int *page, int *start, int *count) {
+    if (!p || i < 0 || i >= p->match_n) return false;
+    if (page) *page = p->matches[i].page;
+    if (start) *start = p->matches[i].start;
+    if (count) *count = p->matches[i].count;
+    return true;
+}
+
+int pdf_search_match_rects(Pdf *p, int i, int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap) {
+    if (!p || !p->doc || i < 0 || i >= p->match_n || !out || cap <= 0) return 0;
+    int page = p->matches[i].page, start = p->matches[i].start, count = p->matches[i].count;
+    int m = 0;
+    LOCK();
+    FPDF_TEXTPAGE tp = ensure_textpage(p, page);
+    if (tp) m = rects_device(p, start, count, sx, sy, sw, sh, rotate, out, cap);
+    UNLOCK();
+    return m;
 }

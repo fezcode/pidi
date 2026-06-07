@@ -62,4 +62,27 @@ bool pdf_link_at(Pdf *p, int page,
                  int start_x, int start_y, int size_x, int size_y, int rotate,
                  int dev_x, int dev_y, PdfLink *out);
 
+// device-space rect (screen px, relative to the start_x/start_y origin passed in)
+typedef struct { float x, y, w, h; } PdfDRect;
+
+// ---- text selection ----
+int  pdf_text_count(Pdf *p, int page);
+// nearest character index to a device point, or -1. (sx,sy,sw,sh,rotate) = page rect.
+int  pdf_text_index_at(Pdf *p, int page, int sx, int sy, int sw, int sh, int rotate, int dx, int dy);
+// highlight rects (device space) covering char range [a,b]; returns count (<= cap).
+int  pdf_text_sel_rects(Pdf *p, int page, int a, int b,
+                        int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap);
+// extract char range [a,b] as UTF-8. Returns bytes written.
+int  pdf_text_extract(Pdf *p, int page, int a, int b, char *out, int cap);
+
+// ---- full-text search ----
+void pdf_search_set(Pdf *p, const char *query, bool match_case, bool whole_word);
+bool pdf_search_step(Pdf *p, int budget_pages);   // scan some pages; true when complete
+int  pdf_search_count(Pdf *p);
+bool pdf_search_get(Pdf *p, int i, int *page, int *start, int *count);
+int  pdf_search_progress(Pdf *p);                 // pages scanned so far
+void pdf_search_clear(Pdf *p);
+// device-space highlight rects for match `i`; returns count (<= cap).
+int  pdf_search_match_rects(Pdf *p, int i, int sx, int sy, int sw, int sh, int rotate, PdfDRect *out, int cap);
+
 #endif
