@@ -1017,11 +1017,22 @@ int main(int argc, char **argv) {
             } else if (g_panel == PANEL_SEARCH) {
                 Rectangle fld = { px, py, iw, 32 };
                 bool fh = CheckCollisionPointRec(mp, fld) && CheckCollisionPointRec(mp, panelR);
+                bool hasq = g_search_query[0] != 0;
+                Rectangle clrR = { fld.x + fld.width - 28, fld.y + 4, 24, 24 };
                 DrawRectangleRounded(fld, 0.3f, 8, BG1);
                 DrawRectangleRoundedLines(fld, 0.3f, 8, g_search_focus ? alpha(ACCENT, 160) : alpha(MUT, 90));
-                if (!g_search_query[0] && !g_search_focus) DrawTextEx(fSmall, "Find in document…", (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, alpha(MUT, 150));
-                else { char shown[300]; snprintf(shown, sizeof shown, "%s%s", g_search_query, g_search_focus ? "|" : ""); draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, iw - 16); }
-                if (fh && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_search_focus = true; consumed = true; }
+                if (!hasq && !g_search_focus) DrawTextEx(fSmall, "Find in document…", (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, alpha(MUT, 150));
+                else { char shown[300]; snprintf(shown, sizeof shown, "%s%s", g_search_query, g_search_focus ? "|" : ""); draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, hasq ? iw - 40 : iw - 16); }
+                // clear (×) button
+                bool overClr = false;
+                if (hasq) {
+                    overClr = CheckCollisionPointRec(mp, clrR) && CheckCollisionPointRec(mp, panelR);
+                    Vector2 c0 = { clrR.x + 12, clrR.y + 12 }; Color cc = overClr ? TXT : alpha(MUT, 180);
+                    DrawLineEx((Vector2){ c0.x - 5, c0.y - 5 }, (Vector2){ c0.x + 5, c0.y + 5 }, 2.0f, cc);
+                    DrawLineEx((Vector2){ c0.x + 5, c0.y - 5 }, (Vector2){ c0.x - 5, c0.y + 5 }, 2.0f, cc);
+                    if (overClr && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_search_query[0] = 0; pdf_search_clear(P); g_search_cur = -1; g_searching = false; g_search_focus = true; consumed = true; }
+                }
+                if (fh && !overClr && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_search_focus = true; consumed = true; }
                 py += 44;
                 int cnt = pdf_search_count(P);
                 char info[80];
