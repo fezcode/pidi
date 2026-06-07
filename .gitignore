@@ -1,0 +1,17 @@
+# build output
+/build/
+/dist/
+*.o
+*.exe
+
+# vendored prebuilt PDFium (reproducible via tools\fetch-pdfium.ps1)
+/vendor/
+
+# scratch / smoke tests
+/_scratch/
+smoke_out.pdf
+*_probe.txt
+
+# screenshots
+pidi_shot.png
+shot_*.png

@@ -1,0 +1,795 @@
+// pidi — a resizable, native PDF reader in the visual style of tivi/Timp.
+// raylib for the window/UI/GPU; PDFium (pdf.c) for parse/render/text/search/forms.
+// Borderless + resizable, warm-dark + gold, page canvas with async rasterised
+// pages, outline/thumbnail/search panels, multi-mode layout, and Adobe-like keys.
+#include "raylib.h"
+
+#include "pdf.h"
+#include "view.h"
+#include "raster.h"
+#include "osdoc.h"
+#include "config.h"
+#include "singleinst.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+
+#define PIDI_VERSION "0.1.0"
+#define OVERSAMPLE 2.0f
+#define RENDER_CAP 3200
+
+// ---------- palette (tivi warm dark + gold) ----------
+static const Color BG0    = {  18,  16,  13, 255 };
+static const Color BG1    = {   8,   7,   5, 255 };
+static const Color PANELC = {  24,  21,  17, 244 };
+static const Color TXT    = { 236, 227, 207, 255 };
+static const Color MUT    = { 150, 139, 114, 255 };
+static const Color TRK    = {  60,  54,  42, 255 };
+static const Color ACCENT = { 201, 164,  90, 255 };
+static const Color PAGEBG = { 250, 248, 244, 255 };
+
+static Font fBig, fUI, fSmall;
+
+// ---------- helpers ----------
+static Color alpha(Color c, unsigned char a) { c.a = a; return c; }
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void scircle(float cx, float cy, float r, Color c) {
+    int segs = (int)(r * 4.0f); if (segs < 48) segs = 48; if (segs > 256) segs = 256;
+    DrawCircleSector((Vector2){ cx, cy }, r, 0, 360, segs, c);
+}
+
+static void draw_fit(Font f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", txt);
+    if (MeasureTextEx(f, buf, size, sp).x <= maxw) { DrawTextEx(f, buf, pos, size, sp, c); return; }
+    for (int n = (int)strlen(buf); n > 1; n--) {
+        buf[n - 1] = 0; char tmp[1032]; snprintf(tmp, sizeof tmp, "%s…", buf);
+        if (MeasureTextEx(f, tmp, size, sp).x <= maxw) { DrawTextEx(f, tmp, pos, size, sp, c); return; }
+    }
+}
+
+static float IT = 2.0f;   // icon stroke thickness
+
+// ---------- vector icons ----------
+static void ic_chev_left(float cx, float cy, float r, Color c) {
+    DrawLineEx((Vector2){ cx + r * 0.4f, cy - r }, (Vector2){ cx - r * 0.4f, cy }, IT, c);
+    DrawLineEx((Vector2){ cx - r * 0.4f, cy }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
+}
+static void ic_chev_right(float cx, float cy, float r, Color c) {
+    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy }, IT, c);
+    DrawLineEx((Vector2){ cx + r * 0.4f, cy }, (Vector2){ cx - r * 0.4f, cy + r }, IT, c);
+}
+static void ic_magnifier(float cx, float cy, float r, Color c) {
+    DrawRing((Vector2){ cx - r * 0.2f, cy - r * 0.2f }, r * 0.55f, r * 0.55f + IT, 0, 360, 32, c);
+    DrawLineEx((Vector2){ cx + r * 0.25f, cy + r * 0.25f }, (Vector2){ cx + r * 0.8f, cy + r * 0.8f }, IT + 0.4f, c);
+}
+static void ic_zoom_in(float cx, float cy, float r, Color c) {
+    ic_magnifier(cx, cy, r, c);
+    DrawLineEx((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
+    DrawLineEx((Vector2){ cx - r * 0.2f, cy - r * 0.45f }, (Vector2){ cx - r * 0.2f, cy + r * 0.05f }, IT, c);
+}
+static void ic_zoom_out(float cx, float cy, float r, Color c) {
+    ic_magnifier(cx, cy, r, c);
+    DrawLineEx((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
+}
+static void ic_fit_width(float cx, float cy, float r, Color c) {
+    DrawRectangleLinesEx((Rectangle){ cx - r, cy - r * 0.7f, 2 * r, r * 1.4f }, IT, alpha(c, 150));
+    DrawLineEx((Vector2){ cx - r * 0.55f, cy }, (Vector2){ cx + r * 0.55f, cy }, IT, c);
+    DrawTriangle((Vector2){ cx - r * 0.85f, cy }, (Vector2){ cx - r * 0.5f, cy - r * 0.3f }, (Vector2){ cx - r * 0.5f, cy + r * 0.3f }, c);
+    DrawTriangle((Vector2){ cx + r * 0.85f, cy }, (Vector2){ cx + r * 0.5f, cy + r * 0.3f }, (Vector2){ cx + r * 0.5f, cy - r * 0.3f }, c);
+}
+static void ic_fit_page(float cx, float cy, float r, Color c) {
+    DrawRectangleLinesEx((Rectangle){ cx - r * 0.72f, cy - r, r * 1.44f, 2 * r }, IT, alpha(c, 150));
+    float k = r * 0.4f;
+    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r * 0.62f }, (Vector2){ cx - r * 0.4f + k, cy - r * 0.62f }, IT, c);
+    DrawLineEx((Vector2){ cx + r * 0.4f, cy + r * 0.62f }, (Vector2){ cx + r * 0.4f - k, cy + r * 0.62f }, IT, c);
+}
+static void ic_rotate(float cx, float cy, float r, Color c) {
+    DrawRing((Vector2){ cx, cy }, r * 0.7f, r * 0.7f + IT, -40, 210, 32, c);
+    float a = -40 * DEG2RAD;
+    Vector2 tip = { cx + cosf(a) * r * 0.7f, cy + sinf(a) * r * 0.7f };
+    DrawTriangle((Vector2){ tip.x + r * 0.28f, tip.y }, (Vector2){ tip.x - r * 0.18f, tip.y - r * 0.28f }, (Vector2){ tip.x - r * 0.05f, tip.y + r * 0.3f }, c);
+}
+static void ic_list(float cx, float cy, float r, Color c) {
+    for (int i = 0; i < 3; i++) {
+        float yy = cy - r * 0.7f + i * r * 0.7f;
+        DrawCircleV((Vector2){ cx - r * 0.86f, yy }, r * 0.13f, c);
+        DrawLineEx((Vector2){ cx - r * 0.5f, yy }, (Vector2){ cx + r, yy }, IT, c);
+    }
+}
+static void ic_grid(float cx, float cy, float r, Color c) {
+    float s = r * 0.7f;
+    for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++)
+        DrawRectangleLinesEx((Rectangle){ cx - r + a * (s + r * 0.3f), cy - r + b * (s + r * 0.3f), s, s }, IT, c);
+}
+static void ic_gear(float cx, float cy, float r, Color c) {
+    for (int k = 0; k < 8; k++) {
+        float a = k * (PI / 4.0f);
+        DrawLineEx((Vector2){ cx + cosf(a) * r * 0.5f, cy + sinf(a) * r * 0.5f },
+                   (Vector2){ cx + cosf(a) * r * 1.02f, cy + sinf(a) * r * 1.02f }, r * 0.4f, c);
+    }
+    DrawRing((Vector2){ cx, cy }, r * 0.32f, r * 0.72f, 0, 360, 36, c);
+}
+static void ic_full(float cx, float cy, float r, Color c) {
+    float k = r * 0.6f;
+    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r + k, cy - r }, IT, c);
+    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy - r + k }, IT, c);
+    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r - k, cy - r }, IT, c);
+    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r, cy - r + k }, IT, c);
+    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r + k, cy + r }, IT, c);
+    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r, cy + r - k }, IT, c);
+    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r - k, cy + r }, IT, c);
+    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r, cy + r - k }, IT, c);
+}
+
+// ---------- global state ----------
+static Pdf   *P;
+static View   V;
+static Config CFG;
+
+static char g_file[1024];
+static bool g_have_doc;
+
+enum { PANEL_NONE = 0, PANEL_OUTLINE, PANEL_THUMBS, PANEL_SEARCH, PANEL_SETTINGS };
+static int g_panel = PANEL_NONE;
+
+static PdfOutlineItem g_outline[2048];
+static int  g_outline_n;
+static float g_outline_scroll;
+static float g_thumb_scroll;
+
+static char   g_osd[160]; static double g_osd_until;
+static char   g_note[192]; static double g_note_until;
+
+// go-to-page input
+static bool g_goto_active; static char g_goto_buf[16];
+// password modal
+static bool g_pw_active; static char g_pw_buf[128]; static char g_pw_path[1024];
+
+// window / resize (borderless, as in tivi)
+static bool g_fullscreen; static int g_fs_x, g_fs_y, g_fs_w, g_fs_h;
+static bool g_maximized; static int g_rs_x, g_rs_y, g_rs_w, g_rs_h;
+static bool g_resizing; static int g_resize_edge; static float g_fixed_right, g_fixed_bottom;
+static bool g_moving; static Vector2 g_move_grab;
+static bool g_aot;
+
+// canvas drag-to-pan
+static bool g_panning; static Vector2 g_pan_last; static bool g_press_in_canvas; static Vector2 g_press_pos;
+
+static void osd(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vsnprintf(g_osd, sizeof g_osd, fmt, ap); va_end(ap);
+    g_osd_until = GetTime() + 1.7;
+}
+static void note(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vsnprintf(g_note, sizeof g_note, fmt, ap); va_end(ap);
+    g_note_until = GetTime() + 3.0;
+}
+
+// ---------- document open ----------
+static void refresh_outline(void) {
+    g_outline_n = g_have_doc ? pdf_outline(P, g_outline, 2048) : 0;
+    g_outline_scroll = 0;
+}
+
+static bool open_path(const char *path, const char *password) {
+    int r = pdf_open(P, path, password);
+    if (r == PDF_NEED_PASSWORD) {
+        g_pw_active = true; g_pw_buf[0] = 0;
+        snprintf(g_pw_path, sizeof g_pw_path, "%s", path);
+        return false;
+    }
+    if (r != PDF_OK) { osd("Can't open: %s", pdf_error(P)); return false; }
+    g_have_doc = true;
+    snprintf(g_file, sizeof g_file, "%s", path);
+    raster_clear();
+    // view borrows page-size arrays we own; rebuild them for the new document
+    {
+        static float *pw, *ph;
+        int n = pdf_page_count(P);
+        float *npw = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
+        float *nph = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
+        for (int i = 0; i < n; i++) pdf_page_size(P, i, &npw[i], &nph[i]);
+        view_set_doc(&V, n, npw, nph);
+        free(pw); free(ph); pw = npw; ph = nph;
+    }
+    V.mode = CFG.layout_mode; V.fit = CFG.fit_mode; V.dirty = true;
+    refresh_outline();
+    config_add_recent(&CFG, path);
+    note("Opened  %s", GetFileName(path));
+    g_pw_active = false;
+    return true;
+}
+
+static char g_pick[1024];
+static void pick_cb(const char *path, void *ud) { (void)ud; if (!g_pick[0]) snprintf(g_pick, sizeof g_pick, "%s", path); }
+
+static void open_dialog(void) {
+    // single open for now (first file wins); multi-doc tabs come later
+    g_pick[0] = 0;
+    if (os_open_pdf_files(pick_cb, NULL) > 0 && g_pick[0]) open_path(g_pick, NULL);
+}
+
+// ---------- fullscreen / maximize (borderless, as in tivi) ----------
+static void toggle_fullscreen(void) {
+    void *hwnd = GetWindowHandle();
+    if (!g_fullscreen) {
+        Vector2 wp = GetWindowPosition();
+        g_fs_x = (int)wp.x; g_fs_y = (int)wp.y; g_fs_w = GetScreenWidth(); g_fs_h = GetScreenHeight();
+        int m = GetCurrentMonitor(); Vector2 mp = GetMonitorPosition(m);
+        os_round_window(hwnd, false);
+        SetWindowState(FLAG_WINDOW_TOPMOST);
+        SetWindowPosition((int)mp.x - 1, (int)mp.y - 1);
+        SetWindowSize(GetMonitorWidth(m) + 2, GetMonitorHeight(m) + 2);
+        g_fullscreen = true;
+    } else {
+        if (!g_aot) ClearWindowState(FLAG_WINDOW_TOPMOST);
+        SetWindowSize(g_fs_w, g_fs_h); SetWindowPosition(g_fs_x, g_fs_y);
+        os_round_window(hwnd, true); g_fullscreen = false;
+    }
+}
+static void toggle_maximize(void) {
+    void *hwnd = GetWindowHandle();
+    if (!g_maximized) {
+        Vector2 wp = GetWindowPosition();
+        g_rs_x = (int)wp.x; g_rs_y = (int)wp.y; g_rs_w = GetScreenWidth(); g_rs_h = GetScreenHeight();
+        int x, y, w, h;
+        if (os_work_area(hwnd, &x, &y, &w, &h)) { SetWindowPosition(x, y); SetWindowSize(w, h); }
+        g_maximized = true; os_round_window(hwnd, false);
+    } else {
+        SetWindowSize(g_rs_w, g_rs_h); SetWindowPosition(g_rs_x, g_rs_y);
+        g_maximized = false; os_round_window(hwnd, true);
+    }
+}
+
+// ---------- CLI ----------
+static void print_help(void) {
+    printf(
+"pidi %s — a resizable, native PDF reader (tivi-style, PDFium-powered)\n\n"
+"Usage: pidi [options] [files...]\n\n"
+"Options:\n"
+"  -h, --help       Show this help and exit\n"
+"  -v, --version    Show version and exit\n"
+"  --probe FILE     Print page count / encryption / form type (diagnostic)\n\n"
+"Keys:\n"
+"  Ctrl+O Open    Ctrl++/- Zoom   Ctrl+0 Fit page   Ctrl+2 Fit width\n"
+"  PageUp/Down Prev/next page     Home/End First/last   Arrows/Space Scroll\n"
+"  Ctrl+L / F11 Fullscreen        O Outline   T Thumbnails   Esc Back\n\n"
+"Drag & drop PDFs onto the window to open them.\n", PIDI_VERSION);
+}
+
+static int run_probe(const char *path) {
+    pdf_global_init();
+    Pdf *p = pdf_create();
+    int r = pdf_open(p, path, NULL);
+    if (r == PDF_NEED_PASSWORD) { printf("%s: encrypted (password required)\n", path); pdf_destroy(p); pdf_global_shutdown(); return 0; }
+    if (r != PDF_OK) { printf("%s: cannot open (%s)\n", path, pdf_error(p)); pdf_destroy(p); pdf_global_shutdown(); return 1; }
+    printf("%s\n  pages: %d\n  title: %s\n", path, pdf_page_count(p), pdf_title(p));
+    float w, h; pdf_page_size(p, 0, &w, &h);
+    printf("  page 1 size: %.0f x %.0f pt\n", w, h);
+    pdf_destroy(p); pdf_global_shutdown();
+    return 0;
+}
+
+// ---------- find page under a screen point ----------
+static int page_at(float canvasX, float canvasY, Vector2 mp, Rectangle *out) {
+    int f, l; view_visible(&V, &f, &l);
+    for (int i = f; i <= l; i++) {
+        float sx, sy, sw, sh;
+        if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
+        Rectangle r = { canvasX + sx, canvasY + sy, sw, sh };
+        if (CheckCollisionPointRec(mp, r)) { if (out) *out = r; return i; }
+    }
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    int argn = 0;
+    char **args = os_args_utf8(argc, argv, &argn);
+
+    for (int i = 1; i < argn; i++) {
+        if (!strcmp(args[i], "-h") || !strcmp(args[i], "--help"))    { os_console_attach(); print_help(); return 0; }
+        if (!strcmp(args[i], "-v") || !strcmp(args[i], "--version")) { os_console_attach(); printf("pidi v%s\n", PIDI_VERSION); return 0; }
+        if (!strcmp(args[i], "--probe")) { os_console_attach(); return (i + 1 < argn) ? run_probe(args[i + 1]) : (fprintf(stderr, "--probe needs a FILE\n"), 1); }
+    }
+
+    if (!singleinst_acquire()) {
+        bool sent = false;
+        for (int i = 1; i < argn; i++) if (args[i][0] != '-' && singleinst_send_file(args[i])) sent = true;
+        if (!sent) singleinst_send_focus();
+        return 0;
+    }
+    singleinst_listen_start();
+
+    config_load(&CFG);
+    g_aot = CFG.always_on_top;
+
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
+    SetTraceLogLevel(LOG_WARNING);
+    int initW = (CFG.has_win && CFG.win_w > 300) ? CFG.win_w : 1100;
+    int initH = (CFG.has_win && CFG.win_h > 200) ? CFG.win_h : 800;
+    InitWindow(initW, initH, "pidi");
+    SetWindowMinSize(640, 480);
+    SetTargetFPS(60);
+    SetExitKey(0);
+
+    void *hwnd = GetWindowHandle();
+    os_round_window(hwnd, true);
+    if (CFG.has_win) SetWindowPosition(CFG.win_x, CFG.win_y);
+    if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST);
+
+    // app/taskbar icon — gold rounded square + page mark
+    {
+        RenderTexture2D it = LoadRenderTexture(64, 64);
+        BeginTextureMode(it); ClearBackground(BLANK);
+        DrawRectangleRounded((Rectangle){ 6, 4, 52, 56 }, 0.25f, 16, ACCENT);
+        DrawRectangleRounded((Rectangle){ 18, 16, 28, 8 }, 0.5f, 6, BG1);
+        DrawRectangleRounded((Rectangle){ 18, 30, 28, 6 }, 0.5f, 6, BG1);
+        DrawRectangleRounded((Rectangle){ 18, 42, 18, 6 }, 0.5f, 6, BG1);
+        EndTextureMode();
+        Image ico = LoadImageFromTexture(it.texture); ImageFlipVertical(&ico);
+        SetWindowIcon(ico); UnloadImage(ico); UnloadRenderTexture(it);
+    }
+
+    // fonts (loaded large, drawn small + bilinear → crisp without an SS target)
+    static int cps[680]; int cpc = 0;
+    for (int c = 0x20; c <= 0x24F; c++) cps[cpc++] = c;
+    static const int extra[] = { 0x2026, 0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D };
+    for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) cps[cpc++] = extra[i];
+    fBig   = LoadFontEx("C:/Windows/Fonts/seguisb.ttf", 64, cps, cpc);
+    fUI    = LoadFontEx("C:/Windows/Fonts/segoeui.ttf", 40, cps, cpc);
+    fSmall = LoadFontEx("C:/Windows/Fonts/segoeui.ttf", 30, cps, cpc);
+    if (fBig.texture.id == 0)   fBig = GetFontDefault();
+    if (fUI.texture.id == 0)    fUI = GetFontDefault();
+    if (fSmall.texture.id == 0) fSmall = GetFontDefault();
+    SetTextureFilter(fBig.texture, TEXTURE_FILTER_BILINEAR);
+    SetTextureFilter(fUI.texture, TEXTURE_FILTER_BILINEAR);
+    SetTextureFilter(fSmall.texture, TEXTURE_FILTER_BILINEAR);
+
+    pdf_global_init();
+    P = pdf_create();
+    view_init(&V);
+    raster_init(P);
+
+    // open files from argv
+    for (int i = 1; i < argn; i++) if (args[i][0] != '-') { open_path(args[i], NULL); break; }
+
+    int shot_frame = getenv("PIDI_SHOT") ? 90 : -1, frame = 0;
+    Vector2 lastMouse = GetMousePosition();
+    double last_click_t = -1;
+
+    while (!WindowShouldClose()) {
+        double now = GetTime();
+        int W = GetScreenWidth(), H = GetScreenHeight();
+        Vector2 mp = GetMousePosition();
+        float wheel = GetMouseWheelMove();
+
+        // ---- forwarded files from a 2nd launch ----
+        { char fwd[2048];
+          while (singleinst_poll_file(fwd, sizeof fwd)) open_path(fwd, NULL);
+          if (singleinst_poll_focus()) os_focus_window(hwnd); }
+
+        // ---- drag & drop ----
+        if (IsFileDropped()) {
+            FilePathList d = LoadDroppedFiles();
+            if (d.count > 0) open_path(d.paths[0], NULL);
+            UnloadDroppedFiles(d);
+        }
+
+        // ---- layout regions ----
+        float TBH = 44, BBH = 60;
+        bool panel_open = g_panel != PANEL_NONE;
+        float panelW = panel_open ? (float)(W < 760 ? W - 80 : 330) : 0;
+        float canvasX = 0, canvasY = TBH;
+        float canvasW = W - panelW, canvasH = H - TBH - BBH;
+        Rectangle panelR = { (float)W - panelW, TBH, panelW, (float)H - TBH - BBH };
+
+        // top bar buttons
+        Rectangle openR  = { 14, 9, 26, 26 };
+        Rectangle closeR = { (float)W - 38, 10, 26, 26 };
+        Rectangle maxR   = { (float)W - 72, 10, 26, 26 };
+        Rectangle minR   = { (float)W - 106, 10, 26, 26 };
+        Rectangle aotR   = { (float)W - 140, 10, 26, 26 };
+
+        // bottom bar
+        float by = (float)H - BBH / 2;
+        Rectangle prevR = { 18, by - 16, 32, 32 };
+        Rectangle pageR = { 56, by - 14, 96, 28 };     // page indicator (click → goto)
+        Rectangle nextR = { 156, by - 16, 32, 32 };
+        Rectangle zoutR = { 210, by - 16, 32, 32 };
+        Rectangle zpctR = { 246, by - 14, 64, 28 };
+        Rectangle zinR  = { 312, by - 16, 32, 32 };
+        Rectangle fwR   = { 356, by - 16, 32, 32 };
+        Rectangle fpR   = { 392, by - 16, 32, 32 };
+        Rectangle rotR  = { 432, by - 16, 32, 32 };
+        // right cluster
+        float BS = 32, GAPB = 40, bx = (float)W - 18 - BS;
+        Rectangle fullR = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle setR  = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle srchR = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle thmR  = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle outR  = { bx, by - 16, BS, BS };
+        Rectangle modeR = { 480, by - 16, 70, 32 };    // layout-mode toggle
+
+        bool over_canvas = mp.y > TBH && mp.y < H - BBH && mp.x < W - panelW;
+
+        // ---- window resize (borderless edges) ----
+        if (!g_maximized && !g_fullscreen && !g_resizing && !g_moving) {
+            const float G = 6; int edge = 0;
+            if (mp.x <= G) edge |= 1; if (mp.x >= W - G) edge |= 2;
+            if (mp.y <= G) edge |= 4; if (mp.y >= H - G) edge |= 8;
+            if (edge) {
+                int cur = MOUSE_CURSOR_DEFAULT;
+                if ((edge & 5) == 5 || (edge & 10) == 10) cur = MOUSE_CURSOR_RESIZE_NWSE;
+                else if ((edge & 6) == 6 || (edge & 9) == 9) cur = MOUSE_CURSOR_RESIZE_NESW;
+                else if (edge & 3) cur = MOUSE_CURSOR_RESIZE_EW; else cur = MOUSE_CURSOR_RESIZE_NS;
+                SetMouseCursor(cur);
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    g_resizing = true; g_resize_edge = edge;
+                    Vector2 wp = GetWindowPosition(); g_fixed_right = wp.x + W; g_fixed_bottom = wp.y + H;
+                }
+            } else if (!over_canvas) SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+        }
+        if (g_resizing) {
+            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+                Vector2 wp = GetWindowPosition();
+                float gx = wp.x + mp.x, gy = wp.y + mp.y;
+                int nx = (int)wp.x, ny = (int)wp.y, nw = W, nh = H;
+                if (g_resize_edge & 2) nw = (int)mp.x;
+                if (g_resize_edge & 8) nh = (int)mp.y;
+                if (g_resize_edge & 1) { nx = (int)gx; nw = (int)(g_fixed_right - gx); }
+                if (g_resize_edge & 4) { ny = (int)gy; nh = (int)(g_fixed_bottom - gy); }
+                if (nw < 640) { if (g_resize_edge & 1) nx -= (640 - nw); nw = 640; }
+                if (nh < 480) { if (g_resize_edge & 4) ny -= (480 - nh); nh = 480; }
+                SetWindowSize(nw, nh);
+                if (g_resize_edge & 5) SetWindowPosition(nx, ny);
+            } else { g_resizing = false; SetMouseCursor(MOUSE_CURSOR_DEFAULT); }
+        }
+
+        // ---- window move (drag empty top bar) ----
+        if (!g_resizing && !g_maximized && !g_fullscreen && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)
+            && mp.y < TBH && mp.x > openR.x + 70 && mp.x < aotR.x - 8) { g_moving = true; g_move_grab = mp; }
+        if (g_moving) {
+            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { Vector2 wp = GetWindowPosition(); SetWindowPosition((int)(wp.x + mp.x - g_move_grab.x), (int)(wp.y + mp.y - g_move_grab.y)); }
+            else g_moving = false;
+        }
+
+        // ---- modal: password / goto consume keys first ----
+        if (g_pw_active) {
+            int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_pw_buf); if (ch >= 32 && n < (int)sizeof g_pw_buf - 1) { g_pw_buf[n] = (char)ch; g_pw_buf[n + 1] = 0; } }
+            if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_pw_buf); if (n) g_pw_buf[n - 1] = 0; }
+            if (IsKeyPressed(KEY_ENTER)) open_path(g_pw_path, g_pw_buf);
+            if (IsKeyPressed(KEY_ESCAPE)) g_pw_active = false;
+        } else if (g_goto_active) {
+            int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_goto_buf); if (ch >= '0' && ch <= '9' && n < (int)sizeof g_goto_buf - 1) { g_goto_buf[n] = (char)ch; g_goto_buf[n + 1] = 0; } }
+            if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_goto_buf); if (n) g_goto_buf[n - 1] = 0; }
+            if (IsKeyPressed(KEY_ENTER)) { if (g_goto_buf[0]) { int pg = atoi(g_goto_buf) - 1; view_goto_page(&V, pg); } g_goto_active = false; }
+            if (IsKeyPressed(KEY_ESCAPE)) g_goto_active = false;
+        } else {
+            // ---- keyboard (viewer) ----
+            bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+            if (ctrl && IsKeyPressed(KEY_O)) open_dialog();
+            if (ctrl && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)))      { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
+            if (ctrl && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
+            if (ctrl && IsKeyPressed(KEY_ZERO)) { view_set_fit(&V, FIT_PAGE);  osd("Fit page"); }
+            if (ctrl && IsKeyPressed(KEY_ONE))  { view_set_zoom(&V, 1.0f);     osd("Actual size"); }
+            if (ctrl && IsKeyPressed(KEY_TWO))  { view_set_fit(&V, FIT_WIDTH); osd("Fit width"); }
+            if (ctrl && IsKeyPressed(KEY_L))    toggle_fullscreen();
+            if (IsKeyPressed(KEY_F11)) toggle_fullscreen();
+            if (!ctrl && IsKeyPressed(KEY_O)) g_panel = (g_panel == PANEL_OUTLINE) ? PANEL_NONE : PANEL_OUTLINE;
+            if (!ctrl && IsKeyPressed(KEY_T)) g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS;
+            if (IsKeyPressed(KEY_PAGE_DOWN)) view_goto_page(&V, view_current_page(&V) + 1);
+            if (IsKeyPressed(KEY_PAGE_UP))   view_goto_page(&V, view_current_page(&V) - 1);
+            if (IsKeyPressed(KEY_HOME)) view_goto_page(&V, 0);
+            if (IsKeyPressed(KEY_END))  view_goto_page(&V, pdf_page_count(P) - 1);
+            if (IsKeyDown(KEY_DOWN))  view_scroll_by(&V, 0,  900 * GetFrameTime());
+            if (IsKeyDown(KEY_UP))    view_scroll_by(&V, 0, -900 * GetFrameTime());
+            if (IsKeyPressed(KEY_SPACE)) view_scroll_by(&V, 0, canvasH * 0.9f);
+            if (IsKeyPressed(KEY_ESCAPE)) { if (g_panel != PANEL_NONE) g_panel = PANEL_NONE; else if (g_fullscreen) toggle_fullscreen(); }
+        }
+
+        // ---- mouse wheel: scroll, or Ctrl+wheel = zoom-to-cursor ----
+        if (wheel != 0 && over_canvas && !g_pw_active) {
+            bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+            if (ctrl) view_zoom_at(&V, wheel > 0 ? 1.12f : 1.0f / 1.12f, mp.x - canvasX, mp.y - canvasY);
+            else if (IsKeyDown(KEY_LEFT_SHIFT)) view_scroll_by(&V, -wheel * 90, 0);
+            else view_scroll_by(&V, 0, -wheel * 90);
+        } else if (wheel != 0 && g_panel == PANEL_OUTLINE && CheckCollisionPointRec(mp, panelR)) {
+            g_outline_scroll -= wheel * 48;
+        } else if (wheel != 0 && g_panel == PANEL_THUMBS && CheckCollisionPointRec(mp, panelR)) {
+            g_thumb_scroll -= wheel * 90;
+        }
+
+        // ---- clicks on chrome ----
+        bool consumed = false;
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_resizing && !g_moving && !g_pw_active) {
+            if (CheckCollisionPointRec(mp, closeR)) break;
+            else if (CheckCollisionPointRec(mp, minR)) { MinimizeWindow(); consumed = true; }
+            else if (CheckCollisionPointRec(mp, maxR)) { toggle_maximize(); consumed = true; }
+            else if (CheckCollisionPointRec(mp, aotR)) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); osd(g_aot ? "Always on top" : "Always on top off"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, openR)) { open_dialog(); consumed = true; }
+            else if (g_have_doc && CheckCollisionPointRec(mp, prevR)) { view_goto_page(&V, view_current_page(&V) - 1); consumed = true; }
+            else if (g_have_doc && CheckCollisionPointRec(mp, nextR)) { view_goto_page(&V, view_current_page(&V) + 1); consumed = true; }
+            else if (g_have_doc && CheckCollisionPointRec(mp, pageR)) { g_goto_active = true; g_goto_buf[0] = 0; consumed = true; }
+            else if (CheckCollisionPointRec(mp, zoutR)) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); consumed = true; }
+            else if (CheckCollisionPointRec(mp, zinR))  { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); consumed = true; }
+            else if (CheckCollisionPointRec(mp, fwR))   { view_set_fit(&V, FIT_WIDTH); osd("Fit width"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, fpR))   { view_set_fit(&V, FIT_PAGE); osd("Fit page"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, rotR))  { view_set_rotate(&V, (V.rotate + 1) & 3); osd("Rotated"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, modeR)) { view_set_mode(&V, (V.mode + 1) % 3); CFG.layout_mode = V.mode; osd(V.mode == 0 ? "Single page" : V.mode == 1 ? "Continuous" : "Two-up"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, outR))  { g_panel = (g_panel == PANEL_OUTLINE) ? PANEL_NONE : PANEL_OUTLINE; consumed = true; }
+            else if (CheckCollisionPointRec(mp, thmR))  { g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS; consumed = true; }
+            else if (CheckCollisionPointRec(mp, srchR)) { g_panel = (g_panel == PANEL_SEARCH) ? PANEL_NONE : PANEL_SEARCH; consumed = true; }
+            else if (CheckCollisionPointRec(mp, setR))  { g_panel = (g_panel == PANEL_SETTINGS) ? PANEL_NONE : PANEL_SETTINGS; consumed = true; }
+            else if (CheckCollisionPointRec(mp, fullR)) { toggle_fullscreen(); consumed = true; }
+        }
+
+        // ---- canvas press: pan vs link click ----
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && over_canvas && !consumed && g_have_doc) {
+            g_press_in_canvas = true; g_press_pos = mp; g_pan_last = mp; g_panning = false;
+        }
+        if (g_press_in_canvas && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            if (!g_panning && (fabsf(mp.x - g_press_pos.x) + fabsf(mp.y - g_press_pos.y)) > 5) g_panning = true;
+            if (g_panning) { view_scroll_by(&V, g_pan_last.x - mp.x, g_pan_last.y - mp.y); g_pan_last = mp; SetMouseCursor(MOUSE_CURSOR_RESIZE_ALL); }
+        }
+        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && g_press_in_canvas) {
+            if (!g_panning) {
+                // click without drag → link hit-test or double-click fullscreen
+                Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
+                if (pg >= 0) {
+                    if (now - last_click_t < 0.32) { toggle_fullscreen(); last_click_t = -1; }
+                    else {
+                        last_click_t = now;
+                        PdfLink lk;
+                        if (pdf_link_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, &lk) && lk.valid) {
+                            if (lk.is_uri) { os_open_url(lk.uri); osd("Opening link…"); }
+                            else if (lk.dest_page >= 0) view_goto_page(&V, lk.dest_page);
+                        }
+                    }
+                }
+            }
+            g_press_in_canvas = false; g_panning = false;
+            if (over_canvas) SetMouseCursor(MOUSE_CURSOR_DEFAULT);
+        }
+
+        // ---- layout + raster requests ----
+        view_layout(&V, canvasW, canvasH);
+        int curPage = g_have_doc ? view_current_page(&V) : 0;
+        raster_begin_frame();
+        if (g_have_doc) {
+            int f, l; view_visible(&V, &f, &l);
+            int lo = f - 1, hi = l + 1;
+            if (lo < 0) lo = 0; if (hi >= pdf_page_count(P)) hi = pdf_page_count(P) - 1;
+            for (int i = lo; i <= hi; i++) {
+                float sx, sy, sw, sh; if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
+                int rw = (int)(sw * OVERSAMPLE), rh = (int)(sh * OVERSAMPLE);
+                int mx = rw > rh ? rw : rh; if (mx > RENDER_CAP) { float k = RENDER_CAP / (float)mx; rw = (int)(rw * k); rh = (int)(rh * k); }
+                if (rw < 1) rw = 1; if (rh < 1) rh = 1;
+                raster_request(P, i, rw, rh, V.rotate, abs(i - curPage));
+            }
+        }
+
+        // ====== DRAW ======
+        BeginDrawing();
+        ClearBackground(BG1);
+
+        // ---- page canvas ----
+        BeginScissorMode(0, (int)TBH, (int)canvasW, (int)canvasH);
+        if (!g_have_doc) {
+            DrawRectangleGradientV(0, (int)TBH, (int)canvasW, (int)canvasH, BG0, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 50, TBH + canvasH / 2 - 86, 100, 116 }, 0.18f, 16, ACCENT);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 60, 56, 12 }, 0.5f, 6, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 36, 56, 10 }, 0.5f, 6, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 14, 34, 10 }, 0.5f, 6, BG1);
+            const char *t1 = "Drop a PDF to begin";
+            Vector2 m1 = MeasureTextEx(fBig, t1, 40, 0.3f);
+            DrawTextEx(fBig, t1, (Vector2){ (canvasW - m1.x) / 2, TBH + canvasH / 2 + 50 }, 40, 0.3f, TXT);
+            const char *t2 = "or press Ctrl+O / the + button to open";
+            Vector2 m2 = MeasureTextEx(fSmall, t2, 19, 0.3f);
+            DrawTextEx(fSmall, t2, (Vector2){ (canvasW - m2.x) / 2, TBH + canvasH / 2 + 102 }, 19, 0.3f, MUT);
+        } else {
+            int f, l; view_visible(&V, &f, &l);
+            for (int i = f; i <= l; i++) {
+                float sx, sy, sw, sh; if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
+                Rectangle r = { canvasX + sx, canvasY + sy, sw, sh };
+                if (CFG.page_shadow) DrawRectangleRounded((Rectangle){ r.x + 3, r.y + 5, r.width, r.height }, 0.012f, 6, alpha(BLACK, 90));
+                Texture2D *t = raster_get(i);
+                if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, r, (Vector2){ 0, 0 }, 0, WHITE);
+                else { DrawRectangleRec(r, PAGEBG); char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1); Vector2 mw = MeasureTextEx(fSmall, pn, 20, 0); DrawTextEx(fSmall, pn, (Vector2){ r.x + r.width / 2 - mw.x / 2, r.y + r.height / 2 }, 20, 0, alpha(MUT, 120)); }
+            }
+        }
+        EndScissorMode();
+
+        // ---- top bar ----
+        DrawRectangleGradientV(0, 0, W, (int)TBH + 18, alpha(BG1, 235), alpha(BG1, 0));
+        DrawRectangle(0, 0, W, (int)TBH, alpha(BG1, 220));
+        DrawTextEx(fUI, "pidi", (Vector2){ openR.x + 38, 11 }, 24, 1.5f, ACCENT);
+        if (g_have_doc) draw_fit(fSmall, pdf_title(P), (Vector2){ openR.x + 110, 15 }, 18, 0.2f, MUT, W * 0.5f);
+        // open +
+        Color co = CheckCollisionPointRec(mp, openR) ? TXT : MUT;
+        DrawRing((Vector2){ openR.x + 13, openR.y + 13 }, 9, 11, 0, 360, 28, co);
+        DrawLineEx((Vector2){ openR.x + 13, openR.y + 8 }, (Vector2){ openR.x + 13, openR.y + 18 }, IT, co);
+        DrawLineEx((Vector2){ openR.x + 8, openR.y + 13 }, (Vector2){ openR.x + 18, openR.y + 13 }, IT, co);
+        // aot pin
+        Color cp = g_aot ? ACCENT : (CheckCollisionPointRec(mp, aotR) ? TXT : MUT);
+        DrawLineEx((Vector2){ aotR.x + 5, aotR.y + 17 }, (Vector2){ aotR.x + 21, aotR.y + 17 }, IT, cp);
+        DrawLineEx((Vector2){ aotR.x + 13, aotR.y + 7 }, (Vector2){ aotR.x + 13, aotR.y + 17 }, IT, cp);
+        DrawCircleV((Vector2){ aotR.x + 13, aotR.y + 7 }, 3, cp);
+        // min / max / close
+        Color cmn = CheckCollisionPointRec(mp, minR) ? TXT : MUT;
+        DrawLineEx((Vector2){ minR.x + 6, minR.y + 15 }, (Vector2){ minR.x + 20, minR.y + 15 }, IT, cmn);
+        Color cmx = CheckCollisionPointRec(mp, maxR) ? TXT : MUT;
+        DrawRectangleLinesEx((Rectangle){ maxR.x + 6, maxR.y + 6, 14, 14 }, 1.5f, cmx);
+        Color ccl = CheckCollisionPointRec(mp, closeR) ? (Color){ 235, 110, 90, 255 } : MUT;
+        DrawLineEx((Vector2){ closeR.x + 7, closeR.y + 7 }, (Vector2){ closeR.x + 19, closeR.y + 19 }, 1.8f, ccl);
+        DrawLineEx((Vector2){ closeR.x + 19, closeR.y + 7 }, (Vector2){ closeR.x + 7, closeR.y + 19 }, 1.8f, ccl);
+
+        // ---- bottom bar ----
+        DrawRectangleGradientV(0, (int)(H - BBH - 16), W, 16, alpha(BG1, 0), alpha(BG1, 235));
+        DrawRectangle(0, (int)(H - BBH), W, (int)BBH, alpha(BG1, 235));
+        if (g_have_doc) {
+            int npages = pdf_page_count(P);
+            ic_chev_left(prevR.x + 16, prevR.y + 16, 8, CheckCollisionPointRec(mp, prevR) ? TXT : MUT);
+            ic_chev_right(nextR.x + 16, nextR.y + 16, 8, CheckCollisionPointRec(mp, nextR) ? TXT : MUT);
+            char pg[32];
+            if (g_goto_active) snprintf(pg, sizeof pg, "%s|", g_goto_buf);
+            else snprintf(pg, sizeof pg, "%d / %d", curPage + 1, npages);
+            bool ph = CheckCollisionPointRec(mp, pageR) || g_goto_active;
+            DrawRectangleRounded(pageR, 0.4f, 8, ph ? alpha(ACCENT, 40) : alpha(BG0, 180));
+            Vector2 mw = MeasureTextEx(fSmall, pg, 17, 0.3f);
+            DrawTextEx(fSmall, pg, (Vector2){ pageR.x + (pageR.width - mw.x) / 2, pageR.y + 5 }, 17, 0.3f, ph ? ACCENT : TXT);
+            // zoom
+            ic_zoom_out(zoutR.x + 16, zoutR.y + 16, 9, CheckCollisionPointRec(mp, zoutR) ? TXT : MUT);
+            char zb[16]; snprintf(zb, sizeof zb, "%d%%", (int)(V.zoom * 100 + 0.5f));
+            Vector2 zm = MeasureTextEx(fSmall, zb, 16, 0.3f);
+            DrawTextEx(fSmall, zb, (Vector2){ zpctR.x + (zpctR.width - zm.x) / 2, zpctR.y + 6 }, 16, 0.3f, MUT);
+            ic_zoom_in(zinR.x + 16, zinR.y + 16, 9, CheckCollisionPointRec(mp, zinR) ? TXT : MUT);
+            ic_fit_width(fwR.x + 16, fwR.y + 16, 9, V.fit == FIT_WIDTH ? ACCENT : (CheckCollisionPointRec(mp, fwR) ? TXT : MUT));
+            ic_fit_page(fpR.x + 16, fpR.y + 16, 9, V.fit == FIT_PAGE ? ACCENT : (CheckCollisionPointRec(mp, fpR) ? TXT : MUT));
+            ic_rotate(rotR.x + 16, rotR.y + 16, 9, CheckCollisionPointRec(mp, rotR) ? TXT : MUT);
+            // mode toggle
+            bool mh = CheckCollisionPointRec(mp, modeR);
+            DrawRectangleRoundedLines(modeR, 0.4f, 8, mh ? ACCENT : alpha(MUT, 120));
+            const char *mn = V.mode == 0 ? "1 page" : V.mode == 1 ? "scroll" : "2-up";
+            Vector2 mm = MeasureTextEx(fSmall, mn, 15, 0.2f);
+            DrawTextEx(fSmall, mn, (Vector2){ modeR.x + (modeR.width - mm.x) / 2, modeR.y + 8 }, 15, 0.2f, mh ? ACCENT : MUT);
+        }
+        ic_list(outR.x + 16, outR.y + 16, 9, g_panel == PANEL_OUTLINE ? ACCENT : (CheckCollisionPointRec(mp, outR) ? TXT : MUT));
+        ic_grid(thmR.x + 16, thmR.y + 16, 9, g_panel == PANEL_THUMBS ? ACCENT : (CheckCollisionPointRec(mp, thmR) ? TXT : MUT));
+        ic_magnifier(srchR.x + 16, srchR.y + 16, 10, g_panel == PANEL_SEARCH ? ACCENT : (CheckCollisionPointRec(mp, srchR) ? TXT : MUT));
+        ic_gear(setR.x + 16, setR.y + 16, 9, g_panel == PANEL_SETTINGS ? ACCENT : (CheckCollisionPointRec(mp, setR) ? TXT : MUT));
+        ic_full(fullR.x + 16, fullR.y + 16, 9, CheckCollisionPointRec(mp, fullR) ? TXT : MUT);
+
+        // ---- right panel ----
+        if (panel_open) {
+            DrawRectangleRec(panelR, PANELC);
+            DrawRectangle((int)panelR.x, (int)panelR.y, 1, (int)panelR.height, alpha(WHITE, 18));
+            float px = panelR.x + 16, py = panelR.y + 14, iw = panelR.width - 30;
+            const char *titles[] = { "", "OUTLINE", "THUMBNAILS", "SEARCH", "SETTINGS" };
+            DrawTextEx(fSmall, titles[g_panel], (Vector2){ px, py }, 15, 2.5f, ACCENT);
+            py += 34;
+            BeginScissorMode((int)panelR.x, (int)py, (int)panelR.width, (int)(panelR.y + panelR.height - py));
+            if (g_panel == PANEL_OUTLINE) {
+                if (g_outline_n == 0) DrawTextEx(fSmall, "No outline in this PDF", (Vector2){ px, py + 6 }, 17, 0.2f, MUT);
+                float y = py - g_outline_scroll;
+                for (int i = 0; i < g_outline_n; i++) {
+                    float rh = 30; Rectangle row = { panelR.x + 4, y, panelR.width - 8, rh - 2 };
+                    if (y + rh > py - 2 && y < panelR.y + panelR.height) {
+                        bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
+                        if (hov) DrawRectangleRounded(row, 0.3f, 5, alpha(WHITE, 14));
+                        bool cur = (g_outline[i].page == curPage);
+                        draw_fit(fSmall, g_outline[i].title, (Vector2){ px + g_outline[i].level * 14, y + 6 }, 16, 0.1f, cur ? ACCENT : alpha(TXT, 220), iw - g_outline[i].level * 14);
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && g_outline[i].page >= 0) { view_goto_page(&V, g_outline[i].page); consumed = true; }
+                    }
+                    y += rh;
+                }
+                float maxsc = g_outline_n * 30 - (panelR.y + panelR.height - py);
+                g_outline_scroll = clampf(g_outline_scroll, 0, maxsc > 0 ? maxsc : 0);
+            } else if (g_panel == PANEL_THUMBS) {
+                int n = pdf_page_count(P);
+                float tw = panelR.width - 40, y = py - g_thumb_scroll;
+                for (int i = 0; i < n; i++) {
+                    float pw, ph; pdf_page_size(P, i, &pw, &ph);
+                    float th = tw * (ph / (pw > 0 ? pw : 1));
+                    if (th > 280) th = 280;
+                    Rectangle tr = { panelR.x + (panelR.width - tw) / 2, y, tw, th };
+                    if (y + th > py - 4 && y < panelR.y + panelR.height) {
+                        bool hov = CheckCollisionPointRec(mp, tr) && CheckCollisionPointRec(mp, panelR);
+                        if (i == curPage) DrawRectangleLinesEx((Rectangle){ tr.x - 3, tr.y - 3, tr.width + 6, tr.height + 6 }, 2, ACCENT);
+                        // request + draw a small raster for the thumb
+                        int rw = (int)tw, rh = (int)th;
+                        raster_request(P, i, rw, rh, V.rotate, 500 + abs(i - curPage));
+                        Texture2D *t = raster_get(i);
+                        if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, tr, (Vector2){ 0, 0 }, 0, WHITE);
+                        else DrawRectangleRec(tr, PAGEBG);
+                        char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1);
+                        DrawTextEx(fSmall, pn, (Vector2){ tr.x + 4, tr.y + th + 2 }, 13, 0.2f, hov ? TXT : MUT);
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { view_goto_page(&V, i); consumed = true; }
+                    }
+                    y += th + 26;
+                }
+                float total = 0; for (int i = 0; i < n; i++) { float pw, ph; pdf_page_size(P, i, &pw, &ph); float th = tw * (ph / (pw > 0 ? pw : 1)); if (th > 280) th = 280; total += th + 26; }
+                float maxsc = total - (panelR.y + panelR.height - py);
+                g_thumb_scroll = clampf(g_thumb_scroll, 0, maxsc > 0 ? maxsc : 0);
+            } else if (g_panel == PANEL_SEARCH) {
+                DrawTextEx(fSmall, "Search arrives in the next build.", (Vector2){ px, py + 6 }, 16, 0.2f, MUT);
+            } else if (g_panel == PANEL_SETTINGS) {
+                const char *labels[3] = { "Always on top", "Page shadow", "Layout: scroll/1page/2-up" };
+                bool st[3] = { g_aot, CFG.page_shadow, false };
+                for (int i = 0; i < 2; i++) {
+                    float yy = py + i * 44;
+                    Rectangle row = { px - 4, yy - 4, iw + 8, 38 };
+                    bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
+                    if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
+                    DrawTextEx(fSmall, labels[i], (Vector2){ px, yy + 4 }, 17, 0.2f, TXT);
+                    float tx = panelR.x + panelR.width - 64;
+                    DrawRectangleRounded((Rectangle){ tx, yy, 46, 24 }, 1, 8, st[i] ? ACCENT : TRK);
+                    scircle(st[i] ? tx + 46 - 12 : tx + 12, yy + 12, 9, st[i] ? BG1 : alpha(TXT, 210));
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                        if (i == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
+                        else CFG.page_shadow = !CFG.page_shadow;
+                        consumed = true;
+                    }
+                }
+                DrawTextEx(fSmall, "pidi v" PIDI_VERSION "  ·  PDFium + raylib", (Vector2){ px, panelR.y + panelR.height - 30 }, 14, 0.2f, alpha(MUT, 200));
+            }
+            EndScissorMode();
+        }
+
+        // ---- OSD toast ----
+        if (now < g_osd_until) {
+            float k = clampf((float)((g_osd_until - now) / 0.4), 0, 1);
+            Vector2 mw = MeasureTextEx(fUI, g_osd, 22, 0.3f);
+            float ox = (canvasW - mw.x) / 2, oy = H - BBH - 64;
+            DrawRectangleRounded((Rectangle){ ox - 18, oy - 9, mw.x + 36, 42 }, 0.5f, 10, alpha(BG1, (unsigned char)(200 * k)));
+            DrawTextEx(fUI, g_osd, (Vector2){ ox, oy }, 22, 0.3f, alpha(TXT, (unsigned char)(255 * k)));
+        }
+        // ---- corner note ----
+        if (now < g_note_until) {
+            float k = clampf((float)((g_note_until - now) / 0.5), 0, 1);
+            Vector2 mw = MeasureTextEx(fSmall, g_note, 17, 0.2f);
+            float bw = mw.x + 38, bh = 46;
+            float nx = (panel_open ? panelR.x : (float)W) - bw - 16, ny = TBH + 14;
+            DrawRectangleRounded((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, alpha(BG0, (unsigned char)(240 * k)));
+            DrawRectangleRounded((Rectangle){ nx, ny + 8, 4, bh - 16 }, 1, 4, alpha(ACCENT, (unsigned char)(255 * k)));
+            draw_fit(fSmall, g_note, (Vector2){ nx + 16, ny + (bh - mw.y) / 2 }, 17, 0.2f, alpha(TXT, (unsigned char)(255 * k)), bw - 28);
+        }
+
+        // ---- password modal ----
+        if (g_pw_active) {
+            DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
+            float mwid = 420, mh = 170, mx = (W - mwid) / 2, myy = (H - mh) / 2;
+            DrawRectangleRounded((Rectangle){ mx, myy, mwid, mh }, 0.06f, 12, PANELC);
+            DrawRectangleRoundedLines((Rectangle){ mx, myy, mwid, mh }, 0.06f, 12, alpha(ACCENT, 90));
+            DrawTextEx(fUI, "Password required", (Vector2){ mx + 26, myy + 22 }, 22, 0.3f, TXT);
+            DrawTextEx(fSmall, "This PDF is encrypted. Enter the password:", (Vector2){ mx + 26, myy + 58 }, 16, 0.2f, MUT);
+            Rectangle fld = { mx + 26, myy + 88, mwid - 52, 34 };
+            DrawRectangleRounded(fld, 0.3f, 8, BG1);
+            DrawRectangleRoundedLines(fld, 0.3f, 8, alpha(ACCENT, 120));
+            char masked[130]; int pn = (int)strlen(g_pw_buf); for (int i = 0; i < pn && i < 128; i++) masked[i] = '*'; masked[pn < 128 ? pn : 128] = 0;
+            char shown[140]; snprintf(shown, sizeof shown, "%s|", masked);
+            DrawTextEx(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 7 }, 18, 0.2f, TXT);
+            DrawTextEx(fSmall, "Enter = unlock      Esc = cancel", (Vector2){ mx + 26, myy + 134 }, 14, 0.2f, MUT);
+        }
+
+        EndDrawing();
+        frame++;
+        if (shot_frame > 0 && frame == shot_frame) TakeScreenshot("pidi_shot.png");
+        if (shot_frame > 0 && frame == shot_frame + 3) break;
+    }
+
+    // persist + cleanup
+    CFG.always_on_top = g_aot; CFG.layout_mode = V.mode; CFG.fit_mode = V.fit;
+    if (!g_maximized && !g_fullscreen) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
+    config_save(&CFG);
+
+    raster_shutdown();
+    pdf_destroy(P);
+    view_free(&V);
+    pdf_global_shutdown();
+    UnloadFont(fBig); UnloadFont(fUI); UnloadFont(fSmall);
+    CloseWindow();
+    return 0;
+}
