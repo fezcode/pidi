@@ -6,7 +6,7 @@
 #define PIDI_MAX_RECENT 16
 #define PIDI_PATH_CAP   1024
 
-// Persisted per-user settings, stored in %APPDATA%\pidi\config.ini.
+// Persisted per-user settings, stored in %APPDATA%\fezcode\pidi\config.ini.
 typedef struct {
     int   win_x, win_y, win_w, win_h;
     bool  has_win;
