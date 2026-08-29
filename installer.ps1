@@ -45,6 +45,17 @@ Invoke-Forge @("build", "--out", $outDir)
 
 $setup = Get-ChildItem $outDir -Filter "pidi-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $setup) { throw "Setup.exe not found in $outDir after build." }
+
+# Verify PE subsystem is GUI (2) - guards against a console-window regression.
+$bytes    = [System.IO.File]::ReadAllBytes($setup.FullName)
+$peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+$subsys   = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+$subName  = switch ($subsys) { 2 { "GUI" } 3 { "CONSOLE" } default { "OTHER($subsys)" } }
+
 Write-Host ""
 Write-Host "Done. Output: $($setup.FullName)" -ForegroundColor Green
-Write-Host ("  size: {0} MB" -f [math]::Round($setup.Length/1MB,1))
+Write-Host ("  size:      {0} MB" -f [math]::Round($setup.Length/1MB,1))
+Write-Host ("  subsystem: {0}" -f $subName)
+if ($subsys -ne 2) {
+    Write-Warning "Subsystem is not GUI - a console window will appear when users run Setup.exe."
+}

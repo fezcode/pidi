@@ -89,7 +89,7 @@ pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-raylib
 
 ## Configuration
 
-`config.ini` lives in `%APPDATA%\pidi\`. Persisted: window geometry, recent files,
+`config.ini` lives in `%APPDATA%\fezcode\pidi\`. Persisted: window geometry, recent files,
 layout mode, fit mode, page‑shadow, and always‑on‑top.
 
 ## Command line
