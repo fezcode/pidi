@@ -15,6 +15,7 @@ typedef struct {
     int   layout_mode;   // 0 single · 1 continuous · 2 two-up (spread)
     int   fit_mode;      // 0 actual size · 1 fit-width · 2 fit-page
     bool  page_shadow;   // soft drop shadow behind each page
+    bool  hisashi_menubar; // publish the menus to Hisashi's menubar (hoswl); harmless without Hisashi
 
     char  recent[PIDI_MAX_RECENT][PIDI_PATH_CAP];
     int   recent_count;

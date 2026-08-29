@@ -11,6 +11,7 @@
 #include "config.h"
 #include "singleinst.h"
 #include "print.h"
+#include "menubar.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -18,7 +19,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define PIDI_VERSION "0.1.2"
+#define PIDI_VERSION "0.2.0"
 #define OVERSAMPLE 2.0f
 #define RENDER_CAP 3200
 
@@ -214,7 +215,7 @@ static bool g_moving; static Vector2 g_move_grab;
 static bool g_aot;
 
 // unsaved-changes confirmation (before quitting OR opening another file)
-enum { CONFIRM_QUIT = 0, CONFIRM_OPEN = 1 };
+enum { CONFIRM_QUIT = 0, CONFIRM_OPEN = 1, CONFIRM_CLOSE = 2 };
 static bool g_quit, g_confirm, g_close_btn, g_prev_sc;
 static int  g_confirm_action;
 static char g_pending_path[1024];
@@ -291,6 +292,26 @@ static bool open_path(const char *path, const char *password) {
     return true;
 }
 
+// Close the current document (Ctrl+W / File > Close); the window stays open.
+static void close_document(void) {
+    if (!g_have_doc) return;
+    pdf_close(P);
+    g_have_doc = false; g_file[0] = 0;
+    g_has_sel = false; g_selecting = false; g_inking = false; g_noteinput = false; g_forminput = false; g_ctx = false;
+    g_searching = false; g_search_cur = -1; g_search_query[0] = 0;
+    raster_clear();
+    view_set_doc(&V, 0, NULL, NULL);
+    refresh_outline();
+    note("Closed");
+}
+
+// Close, but if the document has unsaved edits, ask first.
+static void request_close(void) {
+    if (!g_have_doc) return;
+    if (pdf_is_dirty(P)) { g_confirm = true; g_confirm_action = CONFIRM_CLOSE; }
+    else close_document();
+}
+
 // Open `path`, but if the current document has unsaved edits, ask first.
 static void request_open(const char *path) {
     if (!path || !*path) return;
@@ -306,6 +327,7 @@ static void confirm_do(int choice) {
     if (choice == 0 && !pdf_save(P, g_file)) { osd("Save failed"); return; }  // keep modal on failure
     if (choice == 0) osd("Saved");
     if (g_confirm_action == CONFIRM_QUIT) { g_quit = true; }
+    else if (g_confirm_action == CONFIRM_CLOSE) { g_confirm = false; close_document(); }
     else { g_confirm = false; open_path(g_pending_path, NULL); }
 }
 
@@ -350,6 +372,88 @@ static void toggle_maximize(void) {
     }
 }
 
+// ---------- actions (shared by the keyboard, the chrome buttons and the Hisashi menubar) ----------
+static void act_zoom(float factor) { view_set_zoom(&V, V.zoom * factor); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
+static void act_fit(int fit)       { view_set_fit(&V, fit); osd(fit == FIT_PAGE ? "Fit page" : "Fit width"); }
+static void act_actual_size(void)  { view_set_zoom(&V, 1.0f); osd("Actual size"); }
+static void act_rotate(void)       { view_set_rotate(&V, (V.rotate + 1) & 3); osd("Rotated"); }
+static void act_set_mode(int mode) {
+    view_set_mode(&V, mode); CFG.layout_mode = V.mode;
+    osd(V.mode == VIEW_SINGLE ? "Single page" : V.mode == VIEW_CONTINUOUS ? "Continuous" : "Two-up");
+}
+static void act_save(bool as_copy) {
+    if (!g_have_doc) return;
+    if (as_copy) { char out[1024]; if (os_save_pdf_file(GetFileName(g_file), out, sizeof out) && pdf_save(P, out)) osd("Saved a copy"); }
+    else osd(pdf_save(P, g_file) ? "Saved" : "Save failed");
+}
+static void act_print(void) { if (g_have_doc) osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled"); }
+static void act_undo(void)  { if (!g_have_doc) return; int pg = pdf_undo(P); if (pg >= 0) { raster_invalidate(pg); osd("Undo"); } else osd("Nothing to undo"); }
+static void act_find(void)  { g_panel = PANEL_SEARCH; g_search_focus = true; }
+static void act_toggle_panel(int panel) { g_panel = (g_panel == panel) ? PANEL_NONE : panel; }
+static void act_toggle_aot(void) {
+    g_aot = !g_aot;
+    if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST);
+    osd(g_aot ? "Always on top" : "Always on top off");
+}
+static void act_set_tool(int tool) {
+    static const char *tn[5] = { "Select", "Hand", "Highlight", "Pen", "Note" };
+    g_tool = tool; osd("%s tool", tn[tool]);
+}
+
+// ---------- Hisashi menubar (hoswl) ----------
+// Item ids are defined in menubar.c. Runs from the main loop (menubar_frame),
+// so actions that pump their own modal loop (open/save dialogs, print) are fine.
+static void menu_click(const char *id) {
+    if (g_confirm || g_pw_active) return;   // a modal owns the input; Hisashi has already raised our window
+    g_ctx = false;
+    int n;
+    if (sscanf(id, "recent.%d", &n) == 1) {
+        if (n >= 0 && n < CFG.recent_count) { char p[PIDI_PATH_CAP]; snprintf(p, sizeof p, "%s", CFG.recent[n]); request_open(p); }
+        return;
+    }
+    bool doc = g_have_doc;
+    #define IS(s) (strcmp(id, s) == 0)
+    if      (IS("file.open"))       open_dialog();
+    else if (IS("file.close"))      request_close();
+    else if (IS("file.save"))       act_save(false);
+    else if (IS("file.saveas"))     act_save(true);
+    else if (IS("file.print"))      act_print();
+    else if (IS("file.quit"))       g_close_btn = true;   // same path as the x button: confirms unsaved edits
+    else if (IS("edit.undo"))       act_undo();
+    else if (IS("edit.copy"))       copy_selection();
+    else if (IS("edit.find"))       act_find();
+    else if (IS("edit.findnext"))   { if (doc) search_goto(1); }
+    else if (IS("edit.findprev"))   { if (doc) search_goto(-1); }
+    else if (IS("view.zoomin"))     act_zoom(1.15f);
+    else if (IS("view.zoomout"))    act_zoom(1 / 1.15f);
+    else if (IS("view.actual"))     act_actual_size();
+    else if (IS("view.fitwidth"))   act_fit(FIT_WIDTH);
+    else if (IS("view.fitpage"))    act_fit(FIT_PAGE);
+    else if (IS("view.single"))     act_set_mode(VIEW_SINGLE);
+    else if (IS("view.continuous")) act_set_mode(VIEW_CONTINUOUS);
+    else if (IS("view.twoup"))      act_set_mode(VIEW_TWOUP);
+    else if (IS("view.rotate"))     act_rotate();
+    else if (IS("view.shadow"))     CFG.page_shadow = !CFG.page_shadow;
+    else if (IS("view.outline"))    act_toggle_panel(PANEL_OUTLINE);
+    else if (IS("view.thumbs"))     act_toggle_panel(PANEL_THUMBS);
+    else if (IS("view.fullscreen")) toggle_fullscreen();
+    else if (IS("go.prev"))         { if (doc) view_goto_page(&V, view_current_page(&V) - 1); }
+    else if (IS("go.next"))         { if (doc) view_goto_page(&V, view_current_page(&V) + 1); }
+    else if (IS("go.first"))        { if (doc) view_goto_page(&V, 0); }
+    else if (IS("go.last"))         { if (doc) view_goto_page(&V, pdf_page_count(P) - 1); }
+    else if (IS("go.page"))         { if (doc) { g_goto_active = true; g_goto_buf[0] = 0; } }
+    else if (IS("tool.select"))     act_set_tool(TOOL_SELECT);
+    else if (IS("tool.hand"))       act_set_tool(TOOL_HAND);
+    else if (IS("tool.highlight"))  act_set_tool(TOOL_HIGHLIGHT);
+    else if (IS("tool.pen"))        act_set_tool(TOOL_INK);
+    else if (IS("tool.note"))       act_set_tool(TOOL_NOTE);
+    else if (IS("tool.settings"))   act_toggle_panel(PANEL_SETTINGS);
+    else if (IS("win.minimize"))    MinimizeWindow();
+    else if (IS("win.maximize"))    toggle_maximize();
+    else if (IS("win.aot"))         act_toggle_aot();
+    #undef IS
+}
+
 // ---------- CLI ----------
 static void print_help(void) {
     printf(
@@ -369,8 +473,9 @@ static void print_help(void) {
 "  V Select tool    H Hand tool           Tools: select/hand/highlight/pen/note\n"
 "  Right-click a selection for Copy / Highlight / Underline / Strike / Search\n"
 "  Click a form field to fill or toggle it\n"
-"  Ctrl+S Save      Ctrl+Shift+S Save as  Ctrl+P  Print\n\n"
-"Drag & drop PDFs onto the window to open them.\n", PIDI_VERSION);
+"  Ctrl+S Save      Ctrl+Shift+S Save as  Ctrl+P  Print   Ctrl+W  Close\n\n"
+"Drag & drop PDFs onto the window to open them.\n"
+"When Hisashi is running, the same menus appear in its menubar (Settings > Hisashi menubar).\n", PIDI_VERSION);
 }
 
 static int run_probe(const char *path) {
@@ -418,6 +523,8 @@ int main(int argc, char **argv) {
 
     config_load(&CFG);
     g_aot = CFG.always_on_top;
+    menubar_init(PIDI_VERSION);
+    menubar_set_enabled(CFG.hisashi_menubar);
 
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
     SetTraceLogLevel(LOG_WARNING);
@@ -490,6 +597,16 @@ int main(int argc, char **argv) {
         { char fwd[2048];
           while (singleinst_poll_file(fwd, sizeof fwd)) request_open(fwd);
           if (singleinst_poll_focus()) os_focus_window(hwnd); }
+
+        // ---- Hisashi menubar: publish the current state, run any clicks ----
+        { MenubarState ms = { 0 };
+          ms.have_doc = g_have_doc; ms.can_undo = g_have_doc && pdf_can_undo(P); ms.has_sel = g_has_sel;
+          ms.aot = g_aot; ms.page_shadow = CFG.page_shadow; ms.fullscreen = g_fullscreen; ms.maximized = g_maximized;
+          ms.outline_open = g_panel == PANEL_OUTLINE; ms.thumbs_open = g_panel == PANEL_THUMBS;
+          ms.layout_mode = V.mode; ms.fit_mode = V.fit; ms.tool = g_tool;
+          ms.recent_count = CFG.recent_count;
+          for (int i = 0; i < CFG.recent_count && i < PIDI_MAX_RECENT; i++) ms.recent[i] = CFG.recent[i];
+          menubar_frame(&ms, menu_click); }
 
         // ---- drag & drop ----
         if (IsFileDropped()) {
@@ -622,23 +739,24 @@ int main(int argc, char **argv) {
             // ---- keyboard (viewer) ----
             bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
             if (ctrl && IsKeyPressed(KEY_O)) open_dialog();
-            if (ctrl && IsKeyPressed(KEY_F)) { g_panel = PANEL_SEARCH; g_search_focus = true; }
+            if (ctrl && IsKeyPressed(KEY_W)) request_close();
+            if (ctrl && IsKeyPressed(KEY_F)) act_find();
             if (ctrl && IsKeyPressed(KEY_C)) copy_selection();
             if (IsKeyPressed(KEY_F3)) search_goto(IsKeyDown(KEY_LEFT_SHIFT) ? -1 : 1);
-            if (IsKeyPressed(KEY_V)) { g_tool = TOOL_SELECT; osd("Select tool"); }
-            if (IsKeyPressed(KEY_H)) { g_tool = TOOL_HAND; osd("Hand tool"); }
-            if (g_have_doc && ctrl && IsKeyPressed(KEY_S)) { if (IsKeyDown(KEY_LEFT_SHIFT)) { char out[1024]; if (os_save_pdf_file(GetFileName(g_file), out, sizeof out) && pdf_save(P, out)) osd("Saved a copy"); } else { if (pdf_save(P, g_file)) osd("Saved"); else osd("Save failed"); } }
-            if (g_have_doc && ctrl && IsKeyPressed(KEY_P)) osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled");
-            if (g_have_doc && ctrl && IsKeyPressed(KEY_Z)) { int pg = pdf_undo(P); if (pg >= 0) { raster_invalidate(pg); osd("Undo"); } else osd("Nothing to undo"); }
-            if (ctrl && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)))      { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
-            if (ctrl && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); }
-            if (ctrl && IsKeyPressed(KEY_ZERO)) { view_set_fit(&V, FIT_PAGE);  osd("Fit page"); }
-            if (ctrl && IsKeyPressed(KEY_ONE))  { view_set_zoom(&V, 1.0f);     osd("Actual size"); }
-            if (ctrl && IsKeyPressed(KEY_TWO))  { view_set_fit(&V, FIT_WIDTH); osd("Fit width"); }
+            if (IsKeyPressed(KEY_V)) act_set_tool(TOOL_SELECT);
+            if (IsKeyPressed(KEY_H)) act_set_tool(TOOL_HAND);
+            if (ctrl && IsKeyPressed(KEY_S)) act_save(IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT));
+            if (ctrl && IsKeyPressed(KEY_P)) act_print();
+            if (ctrl && IsKeyPressed(KEY_Z)) act_undo();
+            if (ctrl && (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)))      act_zoom(1.15f);
+            if (ctrl && (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT))) act_zoom(1 / 1.15f);
+            if (ctrl && IsKeyPressed(KEY_ZERO)) act_fit(FIT_PAGE);
+            if (ctrl && IsKeyPressed(KEY_ONE))  act_actual_size();
+            if (ctrl && IsKeyPressed(KEY_TWO))  act_fit(FIT_WIDTH);
             if (ctrl && IsKeyPressed(KEY_L))    toggle_fullscreen();
             if (IsKeyPressed(KEY_F11)) toggle_fullscreen();
-            if (!ctrl && IsKeyPressed(KEY_O)) g_panel = (g_panel == PANEL_OUTLINE) ? PANEL_NONE : PANEL_OUTLINE;
-            if (!ctrl && IsKeyPressed(KEY_T)) g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS;
+            if (!ctrl && IsKeyPressed(KEY_O)) act_toggle_panel(PANEL_OUTLINE);
+            if (!ctrl && IsKeyPressed(KEY_T)) act_toggle_panel(PANEL_THUMBS);
             if (IsKeyPressed(KEY_PAGE_DOWN)) view_goto_page(&V, view_current_page(&V) + 1);
             if (IsKeyPressed(KEY_PAGE_UP))   view_goto_page(&V, view_current_page(&V) - 1);
             if (IsKeyPressed(KEY_HOME)) view_goto_page(&V, 0);
@@ -667,27 +785,27 @@ int main(int argc, char **argv) {
             if (CheckCollisionPointRec(mp, closeR)) { g_close_btn = true; consumed = true; }
             else if (CheckCollisionPointRec(mp, minR)) { MinimizeWindow(); consumed = true; }
             else if (CheckCollisionPointRec(mp, maxR)) { toggle_maximize(); consumed = true; }
-            else if (CheckCollisionPointRec(mp, aotR)) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); osd(g_aot ? "Always on top" : "Always on top off"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, aotR)) { act_toggle_aot(); consumed = true; }
             else if (CheckCollisionPointRec(mp, openR)) { open_dialog(); consumed = true; }
             else if (g_have_doc && CheckCollisionPointRec(mp, prevR)) { view_goto_page(&V, view_current_page(&V) - 1); consumed = true; }
             else if (g_have_doc && CheckCollisionPointRec(mp, nextR)) { view_goto_page(&V, view_current_page(&V) + 1); consumed = true; }
             else if (g_have_doc && CheckCollisionPointRec(mp, pageR)) { g_goto_active = true; g_goto_buf[0] = 0; consumed = true; }
-            else if (CheckCollisionPointRec(mp, zoutR)) { view_set_zoom(&V, V.zoom / 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); consumed = true; }
-            else if (CheckCollisionPointRec(mp, zinR))  { view_set_zoom(&V, V.zoom * 1.15f); osd("Zoom %d%%", (int)(V.zoom * 100 + 0.5f)); consumed = true; }
-            else if (CheckCollisionPointRec(mp, fwR))   { view_set_fit(&V, FIT_WIDTH); osd("Fit width"); consumed = true; }
-            else if (CheckCollisionPointRec(mp, fpR))   { view_set_fit(&V, FIT_PAGE); osd("Fit page"); consumed = true; }
-            else if (CheckCollisionPointRec(mp, rotR))  { view_set_rotate(&V, (V.rotate + 1) & 3); osd("Rotated"); consumed = true; }
-            else if (CheckCollisionPointRec(mp, modeR)) { view_set_mode(&V, (V.mode + 1) % 3); CFG.layout_mode = V.mode; osd(V.mode == 0 ? "Single page" : V.mode == 1 ? "Continuous" : "Two-up"); consumed = true; }
-            else if (CheckCollisionPointRec(mp, outR))  { g_panel = (g_panel == PANEL_OUTLINE) ? PANEL_NONE : PANEL_OUTLINE; consumed = true; }
-            else if (CheckCollisionPointRec(mp, thmR))  { g_panel = (g_panel == PANEL_THUMBS) ? PANEL_NONE : PANEL_THUMBS; consumed = true; }
-            else if (CheckCollisionPointRec(mp, srchR)) { g_panel = (g_panel == PANEL_SEARCH) ? PANEL_NONE : PANEL_SEARCH; consumed = true; }
-            else if (CheckCollisionPointRec(mp, setR))  { g_panel = (g_panel == PANEL_SETTINGS) ? PANEL_NONE : PANEL_SETTINGS; consumed = true; }
-            else if (g_have_doc && CheckCollisionPointRec(mp, prtR)) { osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled"); consumed = true; }
+            else if (CheckCollisionPointRec(mp, zoutR)) { act_zoom(1 / 1.15f); consumed = true; }
+            else if (CheckCollisionPointRec(mp, zinR))  { act_zoom(1.15f); consumed = true; }
+            else if (CheckCollisionPointRec(mp, fwR))   { act_fit(FIT_WIDTH); consumed = true; }
+            else if (CheckCollisionPointRec(mp, fpR))   { act_fit(FIT_PAGE); consumed = true; }
+            else if (CheckCollisionPointRec(mp, rotR))  { act_rotate(); consumed = true; }
+            else if (CheckCollisionPointRec(mp, modeR)) { act_set_mode((V.mode + 1) % 3); consumed = true; }
+            else if (CheckCollisionPointRec(mp, outR))  { act_toggle_panel(PANEL_OUTLINE); consumed = true; }
+            else if (CheckCollisionPointRec(mp, thmR))  { act_toggle_panel(PANEL_THUMBS); consumed = true; }
+            else if (CheckCollisionPointRec(mp, srchR)) { act_toggle_panel(PANEL_SEARCH); consumed = true; }
+            else if (CheckCollisionPointRec(mp, setR))  { act_toggle_panel(PANEL_SETTINGS); consumed = true; }
+            else if (g_have_doc && CheckCollisionPointRec(mp, prtR)) { act_print(); consumed = true; }
             else if (CheckCollisionPointRec(mp, fullR)) { toggle_fullscreen(); consumed = true; }
         }
         // tool buttons (separate block so it doesn't break the else-if chain above)
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !consumed && !g_resizing && !g_moving && !g_pw_active && !g_confirm) {
-            for (int ti = 0; ti < 5; ti++) if (CheckCollisionPointRec(mp, toolBtns[ti])) { g_tool = ti; const char *tn[5] = { "Select", "Hand", "Highlight", "Pen", "Note" }; osd("%s tool", tn[ti]); consumed = true; break; }
+            for (int ti = 0; ti < 5; ti++) if (CheckCollisionPointRec(mp, toolBtns[ti])) { act_set_tool(ti); consumed = true; break; }
         }
 
         // ---- unsaved-changes confirmation modal ----
@@ -1059,9 +1177,9 @@ int main(int argc, char **argv) {
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (oi == 0) g_search_case = !g_search_case; else g_search_word = !g_search_word; run_search(); consumed = true; }
                 }
             } else if (g_panel == PANEL_SETTINGS) {
-                const char *labels[3] = { "Always on top", "Page shadow", "Layout: scroll/1page/2-up" };
-                bool st[3] = { g_aot, CFG.page_shadow, false };
-                for (int i = 0; i < 2; i++) {
+                const char *labels[3] = { "Always on top", "Page shadow", "Hisashi menubar" };
+                bool st[3] = { g_aot, CFG.page_shadow, CFG.hisashi_menubar };
+                for (int i = 0; i < 3; i++) {
                     float yy = py + i * 44;
                     Rectangle row = { px - 4, yy - 4, iw + 8, 38 };
                     bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
@@ -1072,8 +1190,13 @@ int main(int argc, char **argv) {
                     scircle(st[i] ? tx + 46 - 12 : tx + 12, yy + 12, 9, st[i] ? BG1 : alpha(TXT, 210));
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (i == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
-                        else CFG.page_shadow = !CFG.page_shadow;
+                        else if (i == 1) CFG.page_shadow = !CFG.page_shadow;
+                        else { CFG.hisashi_menubar = !CFG.hisashi_menubar; menubar_set_enabled(CFG.hisashi_menubar); }
                         consumed = true;
+                    }
+                    if (i == 2) {   // the menubar row carries a live status line
+                        const char *status = !CFG.hisashi_menubar ? "off" : menubar_connected() ? "connected" : "waiting for Hisashi";
+                        DrawTextEx(fSmall, status, (Vector2){ px, yy + 24 }, 12, 0.2f, alpha(MUT, 200));
                     }
                 }
                 DrawTextEx(fSmall, "pidi v" PIDI_VERSION "  ·  PDFium + raylib", (Vector2){ px, panelR.y + panelR.height - 30 }, 14, 0.2f, alpha(MUT, 200));
@@ -1197,6 +1320,7 @@ int main(int argc, char **argv) {
     if (!g_maximized && !g_fullscreen) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
     config_save(&CFG);
 
+    menubar_shutdown();
     raster_shutdown();
     pdf_destroy(P);
     view_free(&V);

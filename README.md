@@ -32,6 +32,10 @@ wrapped in a borderless, warm Hi‑Fi interface.
   fit‑to‑page.
 - **System integration** — single‑instance (a second launch hands its file to the
   running window), persistent settings, drag‑and‑drop.
+- **Hisashi menubar** — while [Hisashi](../hisashi) is running, pidi's
+  File / Edit / View / Go / Tools / Window menus appear in its macOS‑style menubar
+  (the [hoswl](../hisashi/docs/hoswl-protocol.md) protocol), with live checkmarks
+  and greyed‑out rows. Switch it off under Settings → *Hisashi menubar*.
 
 ## Building
 
@@ -82,6 +86,7 @@ pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-raylib
 | Ctrl+0 | Fit page | Ctrl+C | Copy selection |
 | Ctrl+1 | Actual size | Ctrl+S / Ctrl+Shift+S | Save / Save as |
 | Ctrl+2 | Fit width | Ctrl+P | Print |
+| Ctrl+W | Close document | | |
 | PgUp / PgDn | Prev / next page | Home / End | First / last page |
 | ↑ / ↓ · Space | Scroll | Ctrl+L / F11 | Fullscreen |
 | V / H | Select / hand tool | O / T | Outline / thumbnails |
@@ -90,7 +95,8 @@ pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-raylib
 ## Configuration
 
 `config.ini` lives in `%APPDATA%\fezcode\pidi\`. Persisted: window geometry, recent files,
-layout mode, fit mode, page‑shadow, and always‑on‑top.
+layout mode, fit mode, page‑shadow, always‑on‑top, and the Hisashi‑menubar switch
+(`hisashi_menubar=1`, on by default — harmless when Hisashi isn't running).
 
 ## Command line
 
@@ -113,6 +119,8 @@ src/
   osdoc.c       native dialogs, DWM corners/shadow, UTF-8 args, console
   config.c      persistent %APPDATA% settings
   singleinst.c  single-instance (forward files to the running window)
+  menubar.c     Hisashi menubar bridge (hoswl) — publishes the menus, dispatches clicks
+  hoswl.h       vendored Hisashi OS Window Layer client (copy of Hisashi/sdk/hoswl — never edited here)
 vendor/pdfium   prebuilt PDFium (fetched by tools\fetch-pdfium.ps1)
 ```
 

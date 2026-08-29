@@ -51,6 +51,7 @@ void config_defaults(Config *c) {
     c->layout_mode = 1;     // continuous
     c->fit_mode    = 1;     // fit-width
     c->page_shadow = true;
+    c->hisashi_menubar = true;
     c->has_win = false;
 }
 
@@ -90,6 +91,7 @@ bool config_load(Config *c) {
             else if (!strcmp(key, "layout_mode"))   c->layout_mode = iv;
             else if (!strcmp(key, "fit_mode"))      c->fit_mode = iv;
             else if (!strcmp(key, "page_shadow"))   c->page_shadow = iv != 0;
+            else if (!strcmp(key, "hisashi_menubar")) c->hisashi_menubar = iv != 0;
             else if (!strcmp(key, "win_x")) { c->win_x = iv; c->has_win = true; }
             else if (!strcmp(key, "win_y")) c->win_y = iv;
             else if (!strcmp(key, "win_w")) c->win_w = iv;
@@ -109,6 +111,7 @@ bool config_save(const Config *c) {
     fprintf(f, "layout_mode=%d\n", c->layout_mode);
     fprintf(f, "fit_mode=%d\n", c->fit_mode);
     fprintf(f, "page_shadow=%d\n", c->page_shadow ? 1 : 0);
+    fprintf(f, "hisashi_menubar=%d\n", c->hisashi_menubar ? 1 : 0);
     if (c->has_win) {
         fprintf(f, "win_x=%d\n", c->win_x);
         fprintf(f, "win_y=%d\n", c->win_y);
