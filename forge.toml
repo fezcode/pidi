@@ -18,7 +18,8 @@ default_dir = "${PROGRAMFILES}/pidi"
 # Settings live in %APPDATA%\fezcode\pidi (outside the install dir), so uninstall
 # never touches them - nothing to keep here.
 [uninstall]
-keep = []
+keep          = []
+settings_dirs = ["${APPDATA}/fezcode/pidi"]     # offered as "Also remove my settings and data"
 
 [[steps]]
 type  = "welcome"
