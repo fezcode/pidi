@@ -19,7 +19,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define PIDI_VERSION "0.2.1"
+#define PIDI_VERSION "0.2.2"
 #define OVERSAMPLE 2.0f
 #define RENDER_CAP 3200
 
