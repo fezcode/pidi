@@ -6,10 +6,6 @@ powered by [PDFium](https://pdfium.googlesource.com/pdfium/) (BSD) for parsing,
 rendering, text, search, forms and annotations. Adobe-Reader-class features
 wrapped in a borderless, warm Hi‑Fi interface.
 
-<p align="center">
-  <img src="examples/banner.png" alt="pidi — reading a PDF" width="720"/>
-</p>
-
 ## Features
 
 - **Renders everything** — text, vector and image content go through PDFium, so
