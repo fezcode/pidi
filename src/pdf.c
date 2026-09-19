@@ -1,6 +1,7 @@
 #include "pdf.h"
 
 #include "fpdfview.h"
+#include "fpdf_catalog.h"
 #include "fpdf_doc.h"
 #include "fpdf_edit.h"
 #include "fpdf_text.h"
@@ -295,6 +296,59 @@ void pdf_page_size(const Pdf *p, int page, float *w, float *h) {
     if (p && p->pw && p->ph && page >= 0 && page < p->page_count) { dw = p->pw[page]; dh = p->ph[page]; }
     if (w) *w = dw;
     if (h) *h = dh;
+}
+
+// CALLER HOLDS THE LOCK. Copy one metadata string into `out` (empty if absent).
+static void meta_str(Pdf *p, const char *key, char *out, int cap) {
+    out[0] = 0;
+    unsigned short buf[512];
+    unsigned long n = FPDF_GetMetaText(p->doc, key, buf, sizeof buf);
+    if (n > 2) utf16le_to_utf8(buf, out, cap);
+}
+
+// PDF dates look like "D:20240115103000+01'00'". Render the part we can trust
+// as "2024-01-15 10:30"; anything shorter or malformed passes through verbatim.
+static void meta_date(Pdf *p, const char *key, char *out, int cap) {
+    char raw[64];
+    meta_str(p, key, raw, sizeof raw);
+    out[0] = 0;
+    const char *d = raw;
+    if (d[0] == 'D' && d[1] == ':') d += 2;
+    int n = 0; while (d[n] >= '0' && d[n] <= '9') n++;
+    if (n < 8) { snprintf(out, cap, "%s", raw); return; }
+    if (n >= 12) snprintf(out, cap, "%.4s-%.2s-%.2s %.2s:%.2s", d, d + 4, d + 6, d + 8, d + 10);
+    else         snprintf(out, cap, "%.4s-%.2s-%.2s", d, d + 4, d + 6);
+}
+
+void pdf_info(Pdf *p, PdfInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!p || !p->doc) return;
+
+    out->pages = p->page_count;
+    out->bytes = (long long)p->data_size;
+    out->has_forms = (p->form_type != FORMTYPE_NONE);
+    pdf_page_size(p, 0, &out->page_w, &out->page_h);
+
+    LOCK();
+    meta_str(p, "Title",    out->title,    sizeof out->title);
+    meta_str(p, "Author",   out->author,   sizeof out->author);
+    meta_str(p, "Subject",  out->subject,  sizeof out->subject);
+    meta_str(p, "Keywords", out->keywords, sizeof out->keywords);
+    meta_str(p, "Creator",  out->creator,  sizeof out->creator);
+    meta_str(p, "Producer", out->producer, sizeof out->producer);
+    meta_date(p, "CreationDate", out->created,  sizeof out->created);
+    meta_date(p, "ModDate",      out->modified, sizeof out->modified);
+
+    int ver = 0;
+    if (FPDF_GetFileVersion(p->doc, &ver)) out->version = ver;
+    // a security handler means the file carries encryption, password or not
+    out->encrypted = (FPDF_GetSecurityHandlerRevision(p->doc) >= 0);
+    out->tagged = (FPDFCatalog_IsTagged(p->doc) != 0);
+    UNLOCK();
+
+    // fall back to the file name, exactly as pdf_title does
+    if (out->title[0] == 0) snprintf(out->title, sizeof out->title, "%s", base_name(p->path));
 }
 
 bool pdf_render_ex(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *out, bool rgba) {

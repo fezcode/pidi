@@ -48,6 +48,23 @@ int  pdf_page_count(const Pdf *p);
 // Page size in PDF points (1/72").  Safe for any index in range.
 void pdf_page_size(const Pdf *p, int page, float *w, float *h);
 
+// ---- document properties ----
+// Everything the properties panel shows. Strings are UTF-8 and always
+// NUL-terminated; a field the PDF doesn't carry comes back empty.
+typedef struct {
+    char title[256], author[256], subject[256], keywords[256];
+    char creator[256], producer[256];
+    char created[64], modified[64];   // "2024-01-15 10:30", or empty
+    int  version;                     // file version x10 (17 = PDF 1.7), 0 = unknown
+    int  pages;
+    float page_w, page_h;             // first page, in points
+    bool encrypted, has_forms, tagged;
+    long long bytes;                  // file size
+} PdfInfo;
+
+// Fill `out` for the open document. Safe on a closed Pdf (yields a zeroed struct).
+void pdf_info(Pdf *p, PdfInfo *out);
+
 // Render `page` into `rgba` (caller-owned, out_w*out_h*4 bytes, RGBA8888).
 // rotate ∈ {0,1,2,3} = 0/90/180/270 clockwise. Includes existing annotations.
 bool pdf_render(Pdf *p, int page, int out_w, int out_h, int rotate, uint8_t *rgba);

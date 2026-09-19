@@ -21,9 +21,12 @@ typedef struct {
     bool outline_open, thumbs_open;
     int  layout_mode;                     // VIEW_SINGLE / VIEW_CONTINUOUS / VIEW_TWOUP
     int  fit_mode;                        // FIT_NONE / FIT_WIDTH / FIT_PAGE
+    int  page_tone;                       // TONE_DAY / TONE_NIGHT / TONE_SEPIA / TONE_DIM
     int  tool;                            // 0 select · 1 hand · 2 highlight · 3 pen · 4 note
     int  recent_count;
     const char *recent[PIDI_MAX_RECENT];  // full paths; the bar shows the file names
+    int  tab_count, tab_active;           // open documents; the Window menu lists them
+    const char *tabs[PIDI_MAX_TABS];      // full paths; the bar shows the file names
 } MenubarState;
 
 void menubar_init(const char *app_version);   // once, before the first menubar_frame

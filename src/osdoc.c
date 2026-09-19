@@ -126,11 +126,17 @@ bool os_work_area(void *hwnd, int *x, int *y, int *w, int *h) {
     return true;
 }
 
+// pidi links -mwindows (GUI subsystem), so the CLI modes borrow the console they
+// were launched from. Only streams that aren't already pointed somewhere get
+// reopened on CONOUT$ — otherwise `pidi --info x.pdf > out.txt`, or a pipe into
+// another tool, would be swallowed by the console.
 void os_console_attach(void) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        freopen("CONOUT$", "w", stdout);
-        freopen("CONOUT$", "w", stderr);
-    }
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE), he = GetStdHandle(STD_ERROR_HANDLE);
+    bool out_piped = (ho && ho != INVALID_HANDLE_VALUE && GetFileType(ho) != FILE_TYPE_UNKNOWN);
+    bool err_piped = (he && he != INVALID_HANDLE_VALUE && GetFileType(he) != FILE_TYPE_UNKNOWN);
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    if (!out_piped) freopen("CONOUT$", "w", stdout);
+    if (!err_piped) freopen("CONOUT$", "w", stderr);
 }
 
 void os_open_url(const char *utf8) {

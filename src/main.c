@@ -20,7 +20,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define PIDI_VERSION "0.2.2"
+#define PIDI_VERSION "0.3.0"
 #define OVERSAMPLE 2.0f
 #define RENDER_CAP 3200
 
@@ -158,21 +158,73 @@ static void ic_print(float cx, float cy, float r, Color c) {   // printer
     DrawCircleV((Vector2){ cx + r * 0.6f, cy + r * 0.02f }, 1.6f, c);
 }
 
-// ---------- global state ----------
-static Pdf   *P;
-static View   V;
-static Config CFG;
+// ---------- open documents (tabs) ----------
+#define MAX_TABS PIDI_MAX_TABS
 
-static char g_file[1024];
-static bool g_have_doc;
+// One open document. The window chrome, the tools and the panels are shared by
+// every tab; this is the state that has to follow the active one.
+typedef struct {
+    Pdf   *pdf;
+    View   view;
+    bool   open;
+    char   path[PIDI_PATH_CAP];
+    float *pw, *ph;             // page-size arrays the view borrows (we own them)
+    // text selection
+    bool   has_sel; int sel_page, sel_a, sel_b;
+    // search
+    char   query[256]; bool scase, sword, searching; int scur;
+    // panel scroll offsets
+    float  outline_scroll, thumb_scroll, results_scroll;
+    // reading position to restore on the first laid-out frame (see doc_apply_restore)
+    bool   want_restore; int rs_page, rs_fit, rs_mode; float rs_zoom, rs_scroll;
+} Doc;
+
+static Doc g_docs[MAX_TABS];
+static int g_ndocs = 1;         // always >= 1 — an empty pidi is one empty tab
+static int g_active;
+
+// The active document, under the short names the rest of this file reads. These
+// are lvalues: `g_have_doc = true` and `sizeof g_file` both still do the right
+// thing, so tabs didn't need a sweep through every call site.
+#define DOC              (&g_docs[g_active])
+#define P                (DOC->pdf)
+#define V                (DOC->view)
+#define g_file           (DOC->path)
+#define g_have_doc       (DOC->open)
+#define g_has_sel        (DOC->has_sel)
+#define g_sel_page       (DOC->sel_page)
+#define g_sel_a          (DOC->sel_a)
+#define g_sel_b          (DOC->sel_b)
+#define g_search_query   (DOC->query)
+#define g_search_case    (DOC->scase)
+#define g_search_word    (DOC->sword)
+#define g_searching      (DOC->searching)
+#define g_search_cur     (DOC->scur)
+#define g_outline_scroll (DOC->outline_scroll)
+#define g_thumb_scroll   (DOC->thumb_scroll)
+#define g_results_scroll (DOC->results_scroll)
+
+static Config CFG;
 
 enum { PANEL_NONE = 0, PANEL_OUTLINE, PANEL_THUMBS, PANEL_SEARCH, PANEL_SETTINGS };
 static int g_panel = PANEL_NONE;
 
+// Outline is derived from the active document, so one buffer serves every tab —
+// refresh_outline() rebuilds it whenever the active document changes.
 static PdfOutlineItem g_outline[2048];
 static int  g_outline_n;
-static float g_outline_scroll;
-static float g_thumb_scroll;
+
+// document properties modal
+static bool g_props;
+
+// Search-result snippets for the results list. Rebuilt when a search finishes or
+// the active tab changes; extracting context per frame would hammer PDFium.
+#define SNIP_MAX 400
+static Pdf *g_snip_owner;
+static char g_snip_q[256];
+static int  g_snip_n;
+static int  g_snip_page[SNIP_MAX];
+static char g_snip_txt[SNIP_MAX][132];
 
 static char   g_osd[160]; static double g_osd_until;
 static char   g_note[192]; static double g_note_until;
@@ -185,7 +237,7 @@ static bool g_pw_active; static char g_pw_buf[128]; static char g_pw_path[1024];
 // tools + text selection
 enum { TOOL_SELECT = 0, TOOL_HAND = 1, TOOL_HIGHLIGHT = 2, TOOL_INK = 3, TOOL_NOTE = 4 };
 static int  g_tool = TOOL_SELECT;
-static bool g_selecting, g_has_sel; static int g_sel_page, g_sel_a, g_sel_b;
+static bool g_selecting;
 static unsigned g_markup_rgb = 0xFFE03C;   // highlighter yellow
 static unsigned g_ink_rgb    = 0xE0402A;   // red pen
 
@@ -204,9 +256,8 @@ static bool g_forminput; static char g_form_buf[1024]; static int g_form_page, g
 static bool  g_ctx; static float g_ctx_x, g_ctx_y; static int g_ctx_kind; // 0 = selection, 1 = annotation
 static int   g_ctx_apage = -1, g_ctx_aidx = -1;
 
-// search
-static bool g_search_focus, g_searching; static char g_search_query[256];
-static bool g_search_case, g_search_word; static int g_search_cur = -1;
+// search (the query, options and current match live on the document)
+static bool g_search_focus;
 
 // window / resize (borderless, as in tivi)
 static bool g_fullscreen; static int g_fs_x, g_fs_y, g_fs_w, g_fs_h;
@@ -215,11 +266,11 @@ static bool g_resizing; static int g_resize_edge; static float g_fixed_right, g_
 static bool g_moving; static Vector2 g_move_grab;
 static bool g_aot;
 
-// unsaved-changes confirmation (before quitting OR opening another file)
-enum { CONFIRM_QUIT = 0, CONFIRM_OPEN = 1, CONFIRM_CLOSE = 2 };
+// unsaved-changes confirmation (before quitting OR closing a tab)
+enum { CONFIRM_QUIT = 0, CONFIRM_CLOSE = 1 };
 static bool g_quit, g_confirm, g_close_btn, g_prev_sc;
 static int  g_confirm_action;
-static char g_pending_path[1024];
+static int  g_confirm_tab = -1;   // tab the CONFIRM_CLOSE applies to
 
 // canvas drag-to-pan
 static bool g_panning; static Vector2 g_pan_last; static bool g_press_in_canvas; static Vector2 g_press_pos;
@@ -234,11 +285,50 @@ static void note(const char *fmt, ...) {
 }
 
 // ---------- search / selection helpers ----------
+static void snips_clear(void) { g_snip_n = 0; g_snip_owner = NULL; g_snip_q[0] = 0; }
+
+// Pull a line of context around every match, once, when a search settles.
+static void snips_build(void) {
+    snips_clear();
+    if (!g_have_doc) return;
+    g_snip_owner = P;
+    snprintf(g_snip_q, sizeof g_snip_q, "%s", g_search_query);
+    int cnt = pdf_search_count(P);
+    if (cnt > SNIP_MAX) cnt = SNIP_MAX;
+    for (int i = 0; i < cnt; i++) {
+        int pg, st, ct;
+        if (!pdf_search_get(P, i, &pg, &st, &ct)) continue;
+        int a = st - 30; if (a < 0) a = 0;
+        char raw[420];
+        pdf_text_extract(P, pg, a, st + ct + 46, raw, sizeof raw);
+        // squash the PDF's line breaks and runs of spaces into single spaces
+        char clean[118]; int w = 0;
+        bool sp = false;
+        for (int k = 0; raw[k] && w < (int)sizeof clean - 1; k++) {
+            unsigned char ch = (unsigned char)raw[k];
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') { sp = true; continue; }
+            if (sp && w) clean[w++] = ' ';
+            sp = false;
+            clean[w++] = (char)ch;
+        }
+        clean[w] = 0;
+        g_snip_page[i] = pg;
+        snprintf(g_snip_txt[i], sizeof g_snip_txt[i], "%s%s", a > 0 ? "\xE2\x80\xA6" : "", clean);
+    }
+    g_snip_n = cnt;
+}
+
+// True when the cached snippets no longer describe this document's search.
+static bool snips_stale(void) {
+    return g_snip_owner != P || strcmp(g_snip_q, g_search_query) != 0;
+}
+
 static void run_search(void) {
     if (!g_have_doc) return;
     pdf_search_set(P, g_search_query, g_search_case, g_search_word);
     g_searching = (g_search_query[0] != 0);
     g_search_cur = -1;
+    snips_clear();
     if (!g_searching) pdf_search_clear(P);
 }
 static void search_goto(int dir) {
@@ -258,87 +348,207 @@ static void copy_selection(void) {
 // ---------- document open ----------
 static void refresh_outline(void) {
     g_outline_n = g_have_doc ? pdf_outline(P, g_outline, 2048) : 0;
-    g_outline_scroll = 0;
+}
+
+// Store where this document is being read, so reopening it resumes there.
+static void doc_remember_pos(Doc *d) {
+    if (!d->open || !d->path[0]) return;
+    config_set_pos(&CFG, d->path, view_current_page(&d->view), d->view.zoom,
+                   d->view.scroll_y, d->view.fit, d->view.mode);
+}
+
+// Note what config says about this file; the view can't act on it yet.
+static void doc_arm_restore(Doc *d, const char *path) {
+    d->want_restore = false;
+    int pg = 0, fit = CFG.fit_mode, mode = CFG.layout_mode;
+    float zm = 1, sy = 0;
+    if (!CFG.resume || !config_get_pos(&CFG, path, &pg, &zm, &sy, &fit, &mode)) return;
+    d->want_restore = true;
+    d->rs_page = pg; d->rs_zoom = zm; d->rs_scroll = sy; d->rs_fit = fit; d->rs_mode = mode;
+}
+
+// Put the view back where the file was left. This has to wait for the first
+// frame that lays the document out against the real canvas: until then the view
+// has no viewport, so fit-width zoom — and every scroll offset derived from it —
+// is meaningless. Zoom/fit/mode restore exactly; the fine scroll offset only
+// applies when the layout matches the one it was captured in (same zoom),
+// otherwise we settle for the top of the right page.
+static void doc_apply_restore(Doc *d) {
+    d->want_restore = false;
+    if (d->view.vw <= 0 || d->view.vh <= 0) return;
+    view_set_mode(&d->view, d->rs_mode);
+    if (d->rs_fit == FIT_NONE) view_set_zoom(&d->view, d->rs_zoom);
+    else                       view_set_fit(&d->view, d->rs_fit);
+    view_layout(&d->view, d->view.vw, d->view.vh);
+    view_goto_page(&d->view, d->rs_page);
+    if (d->view.mode != VIEW_SINGLE && d->rs_zoom > 0 &&
+        fabsf(d->view.zoom - d->rs_zoom) <= d->rs_zoom * 0.005f) {
+        d->view.scroll_y = d->rs_scroll;
+        view_layout(&d->view, d->view.vw, d->view.vh);   // re-clamp
+    }
+    if (d->rs_page > 0) note("Resumed on page %d", d->rs_page + 1);
 }
 
 static bool open_path(const char *path, const char *password) {
-    int r = pdf_open(P, path, password);
+    Doc *d = DOC;
+    int r = pdf_open(d->pdf, path, password);
     if (r == PDF_NEED_PASSWORD) {
         g_pw_active = true; g_pw_buf[0] = 0;
         snprintf(g_pw_path, sizeof g_pw_path, "%s", path);
         return false;
     }
-    if (r != PDF_OK) { osd("Can't open: %s", pdf_error(P)); return false; }
-    g_have_doc = true;
-    snprintf(g_file, sizeof g_file, "%s", path);
-    g_has_sel = false; g_selecting = false;
-    g_searching = false; g_search_cur = -1; g_search_query[0] = 0; pdf_search_clear(P);
-    raster_clear();
-    // view borrows page-size arrays we own; rebuild them for the new document
+    if (r != PDF_OK) { osd("Can't open: %s", pdf_error(d->pdf)); return false; }
+    d->open = true;
+    snprintf(d->path, sizeof d->path, "%s", path);
+    d->has_sel = false; g_selecting = false;
+    d->searching = false; d->scur = -1; d->query[0] = 0; pdf_search_clear(d->pdf);
+    d->outline_scroll = d->thumb_scroll = d->results_scroll = 0;
+    snips_clear();
+    raster_drop_doc(d->pdf);
+    // the view borrows page-size arrays we own; rebuild them for this document
     {
-        static float *pw, *ph;
-        int n = pdf_page_count(P);
+        int n = pdf_page_count(d->pdf);
         float *npw = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
         float *nph = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
-        for (int i = 0; i < n; i++) pdf_page_size(P, i, &npw[i], &nph[i]);
-        view_set_doc(&V, n, npw, nph);
-        free(pw); free(ph); pw = npw; ph = nph;
+        for (int i = 0; i < n; i++) pdf_page_size(d->pdf, i, &npw[i], &nph[i]);
+        view_set_doc(&d->view, n, npw, nph);
+        free(d->pw); free(d->ph); d->pw = npw; d->ph = nph;
     }
-    V.mode = CFG.layout_mode; V.fit = CFG.fit_mode; V.dirty = true;
+    d->view.mode = CFG.layout_mode; d->view.fit = CFG.fit_mode; d->view.dirty = true;
     refresh_outline();
     config_add_recent(&CFG, path);
-    if (pdf_has_forms(P)) note("Fillable form — click a field to fill it");
-    else note("Opened  %s", GetFileName(path));
+    doc_arm_restore(d, path);
+    if (pdf_has_forms(d->pdf)) note("Fillable form — click a field to fill it");
+    else if (!d->want_restore || d->rs_page == 0) note("Opened  %s", GetFileName(path));
     g_pw_active = false;
     return true;
 }
 
-// Close the current document (Ctrl+W / File > Close); the window stays open.
-static void close_document(void) {
-    if (!g_have_doc) return;
-    pdf_close(P);
-    g_have_doc = false; g_file[0] = 0;
-    g_has_sel = false; g_selecting = false; g_inking = false; g_noteinput = false; g_forminput = false; g_ctx = false;
-    g_searching = false; g_search_cur = -1; g_search_query[0] = 0;
-    raster_clear();
-    view_set_doc(&V, 0, NULL, NULL);
+// ---------- tabs ----------
+static void tab_activate(int i) {
+    if (i < 0 || i >= g_ndocs || i == g_active) return;
+    doc_remember_pos(DOC);
+    g_active = i;
+    g_selecting = false; g_inking = false; g_noteinput = false; g_forminput = false;
+    g_ctx = false; g_search_focus = false;
     refresh_outline();
-    note("Closed");
+    snips_clear();
+}
+
+// Index of the tab showing `path`, or -1.
+static int tab_with_path(const char *path) {
+    for (int i = 0; i < g_ndocs; i++)
+        if (g_docs[i].open && strcmp(g_docs[i].path, path) == 0) return i;
+    return -1;
+}
+
+// Release a tab's document but keep the slot (used for close and for quitting).
+static void doc_release(Doc *d) {
+    doc_remember_pos(d);
+    raster_drop_doc(d->pdf);
+    if (d->pdf) pdf_close(d->pdf);
+    d->open = false; d->path[0] = 0;
+    d->has_sel = false; d->searching = false; d->scur = -1; d->query[0] = 0;
+    d->outline_scroll = d->thumb_scroll = d->results_scroll = 0;
+    view_set_doc(&d->view, 0, NULL, NULL);
+    free(d->pw); free(d->ph); d->pw = d->ph = NULL;
+}
+
+// Close tab `i`. The last tab doesn't disappear — it empties, so the window
+// always has somewhere to drop the next file.
+static void tab_close(int i) {
+    if (i < 0 || i >= g_ndocs) return;
+    Doc *d = &g_docs[i];
+    doc_release(d);
+    if (g_ndocs == 1) { snips_clear(); refresh_outline(); note("Closed"); return; }
+
+    pdf_destroy(d->pdf); d->pdf = NULL;
+    view_free(&d->view);
+    for (int k = i; k < g_ndocs - 1; k++) g_docs[k] = g_docs[k + 1];
+    memset(&g_docs[g_ndocs - 1], 0, sizeof(Doc));
+    g_ndocs--;
+    if (g_active > i) g_active--;
+    else if (g_active == i && g_active >= g_ndocs) g_active = g_ndocs - 1;
+    g_selecting = false; g_inking = false; g_noteinput = false; g_forminput = false; g_ctx = false;
+    refresh_outline();
+    snips_clear();
 }
 
 // Close, but if the document has unsaved edits, ask first.
-static void request_close(void) {
-    if (!g_have_doc) return;
-    if (pdf_is_dirty(P)) { g_confirm = true; g_confirm_action = CONFIRM_CLOSE; }
-    else close_document();
+static void request_close_tab(int i) {
+    if (i < 0 || i >= g_ndocs || !g_docs[i].open) return;
+    if (pdf_is_dirty(g_docs[i].pdf)) {
+        tab_activate(i);                       // show what the question is about
+        g_confirm = true; g_confirm_action = CONFIRM_CLOSE; g_confirm_tab = i;
+    } else tab_close(i);
 }
+static void request_close(void) { request_close_tab(g_active); }
 
-// Open `path`, but if the current document has unsaved edits, ask first.
+// Open `path` in a tab: focus it if it's already open, reuse the active tab when
+// it's empty, otherwise add one. Nothing is ever replaced, so no save prompt.
 static void request_open(const char *path) {
     if (!path || !*path) return;
-    if (g_have_doc && pdf_is_dirty(P)) {
-        g_confirm = true; g_confirm_action = CONFIRM_OPEN;
-        snprintf(g_pending_path, sizeof g_pending_path, "%s", path);
-    } else open_path(path, NULL);
+    int have = tab_with_path(path);
+    if (have >= 0) { tab_activate(have); note("Already open"); return; }
+    bool made_tab = false;
+    if (g_have_doc) {
+        if (g_ndocs >= MAX_TABS) { osd("%d tabs is the limit", MAX_TABS); return; }
+        doc_remember_pos(DOC);
+        int slot = g_ndocs++;
+        Doc *d = &g_docs[slot];
+        memset(d, 0, sizeof(*d));
+        d->pdf = pdf_create();
+        view_init(&d->view);
+        g_active = slot;
+        g_selecting = false; g_ctx = false; g_search_focus = false;
+        made_tab = true;
+    }
+    // A file that won't open shouldn't leave its tab behind. If it's waiting on a
+    // password the tab stays — cancelling that prompt cleans it up instead.
+    if (!open_path(path, NULL) && made_tab && !g_pw_active) tab_close(g_active);
 }
 
 // Resolve the confirm modal. choice: 0 = save, 1 = discard, 2 = cancel.
 static void confirm_do(int choice) {
-    if (choice == 2) { g_confirm = false; return; }
-    if (choice == 0 && !pdf_save(P, g_file)) { osd("Save failed"); return; }  // keep modal on failure
-    if (choice == 0) osd("Saved");
-    if (g_confirm_action == CONFIRM_QUIT) { g_quit = true; }
-    else if (g_confirm_action == CONFIRM_CLOSE) { g_confirm = false; close_document(); }
-    else { g_confirm = false; open_path(g_pending_path, NULL); }
+    if (choice == 2) { g_confirm = false; g_confirm_tab = -1; return; }
+    if (g_confirm_action == CONFIRM_CLOSE) {
+        int t = (g_confirm_tab >= 0 && g_confirm_tab < g_ndocs) ? g_confirm_tab : g_active;
+        if (choice == 0 && !pdf_save(g_docs[t].pdf, g_docs[t].path)) { osd("Save failed"); return; }
+        if (choice == 0) osd("Saved");
+        g_confirm = false; g_confirm_tab = -1;
+        tab_close(t);
+        return;
+    }
+    // CONFIRM_QUIT — save (or discard) every tab that still has edits
+    if (choice == 0) {
+        for (int i = 0; i < g_ndocs; i++) {
+            if (!g_docs[i].open || !pdf_is_dirty(g_docs[i].pdf)) continue;
+            if (!pdf_save(g_docs[i].pdf, g_docs[i].path)) { osd("Save failed"); return; }  // keep modal
+        }
+        osd("Saved");
+    }
+    g_quit = true;
 }
 
-static char g_pick[1024];
-static void pick_cb(const char *path, void *ud) { (void)ud; if (!g_pick[0]) snprintf(g_pick, sizeof g_pick, "%s", path); }
+// How many open tabs have unsaved edits (drives the quit prompt's wording).
+static int dirty_tab_count(void) {
+    int n = 0;
+    for (int i = 0; i < g_ndocs; i++) if (g_docs[i].open && pdf_is_dirty(g_docs[i].pdf)) n++;
+    return n;
+}
+
+// The open dialog is multi-select; each file gets its own tab.
+static char g_pick[MAX_TABS][PIDI_PATH_CAP];
+static int  g_pick_n;
+static void pick_cb(const char *path, void *ud) {
+    (void)ud;
+    if (g_pick_n < MAX_TABS) snprintf(g_pick[g_pick_n++], PIDI_PATH_CAP, "%s", path);
+}
 
 static void open_dialog(void) {
-    // single open for now (first file wins); multi-doc tabs come later
-    g_pick[0] = 0;
-    if (os_open_pdf_files(pick_cb, NULL) > 0 && g_pick[0]) request_open(g_pick);
+    g_pick_n = 0;
+    if (os_open_pdf_files(pick_cb, NULL) > 0)
+        for (int i = 0; i < g_pick_n; i++) request_open(g_pick[i]);
 }
 
 // ---------- fullscreen / maximize (borderless, as in tivi) ----------
@@ -388,9 +598,33 @@ static void act_save(bool as_copy) {
     else osd(pdf_save(P, g_file) ? "Saved" : "Save failed");
 }
 static void act_print(void) { if (g_have_doc) osd(print_document(P, view_current_page(&V)) ? "Sent to printer" : "Print cancelled"); }
-static void act_undo(void)  { if (!g_have_doc) return; int pg = pdf_undo(P); if (pg >= 0) { raster_invalidate(pg); osd("Undo"); } else osd("Nothing to undo"); }
+static void act_undo(void)  { if (!g_have_doc) return; int pg = pdf_undo(P); if (pg >= 0) { raster_invalidate(P, pg); osd("Undo"); } else osd("Nothing to undo"); }
 static void act_find(void)  { g_panel = PANEL_SEARCH; g_search_focus = true; }
 static void act_toggle_panel(int panel) { g_panel = (g_panel == panel) ? PANEL_NONE : panel; }
+
+static const char *tone_name(int t) {
+    return t == TONE_NIGHT ? "Night" : t == TONE_SEPIA ? "Sepia" : t == TONE_DIM ? "Dim" : "Day";
+}
+// Tone is baked into the page cache, so the old pages keep drawing until the
+// re-rendered ones land — no flash, nothing to clear.
+static void act_set_tone(int tone) {
+    if (tone < TONE_DAY || tone > TONE_DIM) tone = TONE_DAY;
+    CFG.page_tone = tone;
+    raster_set_tone(tone);
+    osd("%s", tone_name(tone));
+}
+static void act_cycle_tone(void) { act_set_tone((CFG.page_tone + 1) % 4); }
+// The properties card reads its metadata once, when it opens.
+static PdfInfo g_pinfo;
+static void act_props(void) {
+    if (!g_have_doc) return;
+    g_props = !g_props;
+    if (g_props) pdf_info(P, &g_pinfo);
+}
+static void act_cycle_tab(int dir) {
+    if (g_ndocs < 2) return;
+    tab_activate((g_active + dir + g_ndocs) % g_ndocs);
+}
 static void act_toggle_aot(void) {
     g_aot = !g_aot;
     if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST);
@@ -409,9 +643,10 @@ static void menu_click(const char *id) {
     g_ctx = false;
     int n;
     if (sscanf(id, "recent.%d", &n) == 1) {
-        if (n >= 0 && n < CFG.recent_count) { char p[PIDI_PATH_CAP]; snprintf(p, sizeof p, "%s", CFG.recent[n]); request_open(p); }
+        if (n >= 0 && n < CFG.recent_count) { char p[PIDI_PATH_CAP]; snprintf(p, sizeof p, "%s", CFG.recent[n].path); request_open(p); }
         return;
     }
+    if (sscanf(id, "tab.%d", &n) == 1) { tab_activate(n); return; }
     bool doc = g_have_doc;
     #define IS(s) (strcmp(id, s) == 0)
     if      (IS("file.open"))       open_dialog();
@@ -419,6 +654,7 @@ static void menu_click(const char *id) {
     else if (IS("file.save"))       act_save(false);
     else if (IS("file.saveas"))     act_save(true);
     else if (IS("file.print"))      act_print();
+    else if (IS("file.props"))      act_props();
     else if (IS("file.quit"))       g_close_btn = true;   // same path as the x button: confirms unsaved edits
     else if (IS("edit.undo"))       act_undo();
     else if (IS("edit.copy"))       copy_selection();
@@ -435,6 +671,10 @@ static void menu_click(const char *id) {
     else if (IS("view.twoup"))      act_set_mode(VIEW_TWOUP);
     else if (IS("view.rotate"))     act_rotate();
     else if (IS("view.shadow"))     CFG.page_shadow = !CFG.page_shadow;
+    else if (IS("view.tone.day"))   act_set_tone(TONE_DAY);
+    else if (IS("view.tone.night")) act_set_tone(TONE_NIGHT);
+    else if (IS("view.tone.sepia")) act_set_tone(TONE_SEPIA);
+    else if (IS("view.tone.dim"))   act_set_tone(TONE_DIM);
     else if (IS("view.outline"))    act_toggle_panel(PANEL_OUTLINE);
     else if (IS("view.thumbs"))     act_toggle_panel(PANEL_THUMBS);
     else if (IS("view.fullscreen")) toggle_fullscreen();
@@ -452,6 +692,8 @@ static void menu_click(const char *id) {
     else if (IS("win.minimize"))    MinimizeWindow();
     else if (IS("win.maximize"))    toggle_maximize();
     else if (IS("win.aot"))         act_toggle_aot();
+    else if (IS("win.nexttab"))     act_cycle_tab(1);
+    else if (IS("win.prevtab"))     act_cycle_tab(-1);
     #undef IS
 }
 
@@ -463,18 +705,27 @@ static void print_help(void) {
 "Options:\n"
 "  -h, --help       Show this help and exit\n"
 "  -v, --version    Show version and exit\n"
-"  --probe FILE     Print page count / title / page size (diagnostic)\n\n"
+"  --probe FILE     Print page count / title / page size (diagnostic)\n"
+"  --info FILE      Print full document properties (title, author, dates, ...)\n\n"
+"Several files on the command line open as several tabs (up to 12).\n\n"
 "View:\n"
 "  Ctrl++ / Ctrl+-  Zoom in / out         Ctrl+0  Fit page\n"
 "  Ctrl+1 Actual    Ctrl+2  Fit width     Ctrl+wheel  Zoom to cursor\n"
 "  PageUp/Down Prev/next page   Home/End First/last   Arrows/Space Scroll\n"
-"  Ctrl+L / F11 Fullscreen      O Outline  T Thumbnails  Esc Back\n\n"
+"  Ctrl+L / F11 Fullscreen      O Outline  T Thumbnails  Esc Back\n"
+"  N  Page tone: Day / Night / Sepia / Dim\n\n"
+"Tabs:\n"
+"  Ctrl+O Open in a new tab     Ctrl+W  Close the current tab\n"
+"  Ctrl+Tab / Ctrl+Shift+Tab    Next / previous tab\n"
+"  Ctrl+PageDown / Ctrl+PageUp  Next / previous tab\n\n"
 "Read & annotate:\n"
 "  Ctrl+F Find      F3 Next match         Ctrl+C  Copy selection\n"
 "  V Select tool    H Hand tool           Tools: select/hand/highlight/pen/note\n"
 "  Right-click a selection for Copy / Highlight / Underline / Strike / Search\n"
 "  Click a form field to fill or toggle it\n"
-"  Ctrl+S Save      Ctrl+Shift+S Save as  Ctrl+P  Print   Ctrl+W  Close\n\n"
+"  Ctrl+D Properties                      Ctrl+P  Print\n"
+"  Ctrl+S Save      Ctrl+Shift+S Save as  Ctrl+Z  Undo\n\n"
+"Documents reopen where you left off (Settings > Resume reading position).\n"
 "Drag & drop PDFs onto the window to open them.\n"
 "When Hisashi is running, the same menus appear in its menubar (Settings > Hisashi menubar).\n", PIDI_VERSION);
 }
@@ -488,6 +739,34 @@ static int run_probe(const char *path) {
     printf("%s\n  pages: %d\n  title: %s\n", path, pdf_page_count(p), pdf_title(p));
     float w, h; pdf_page_size(p, 0, &w, &h);
     printf("  page 1 size: %.0f x %.0f pt\n", w, h);
+    pdf_destroy(p); pdf_global_shutdown();
+    return 0;
+}
+
+// --info: the same properties the Ctrl+D panel shows, on stdout.
+static int run_info(const char *path) {
+    pdf_global_init();
+    Pdf *p = pdf_create();
+    int r = pdf_open(p, path, NULL);
+    if (r == PDF_NEED_PASSWORD) { printf("%s: encrypted (password required)\n", path); pdf_destroy(p); pdf_global_shutdown(); return 0; }
+    if (r != PDF_OK) { printf("%s: cannot open (%s)\n", path, pdf_error(p)); pdf_destroy(p); pdf_global_shutdown(); return 1; }
+    PdfInfo in; pdf_info(p, &in);   // pdf_open already set up the form environment
+    printf("%s\n", path);
+    printf("  title:      %s\n", in.title);
+    if (in.author[0])   printf("  author:     %s\n", in.author);
+    if (in.subject[0])  printf("  subject:    %s\n", in.subject);
+    if (in.keywords[0]) printf("  keywords:   %s\n", in.keywords);
+    if (in.creator[0])  printf("  creator:    %s\n", in.creator);
+    if (in.producer[0]) printf("  producer:   %s\n", in.producer);
+    if (in.created[0])  printf("  created:    %s\n", in.created);
+    if (in.modified[0]) printf("  modified:   %s\n", in.modified);
+    printf("  pages:      %d\n", in.pages);
+    printf("  page size:  %.0f x %.0f pt  (%.1f x %.1f in)\n", in.page_w, in.page_h, in.page_w / 72, in.page_h / 72);
+    if (in.version) printf("  pdf:        %d.%d\n", in.version / 10, in.version % 10);
+    printf("  size:       %.1f KB\n", in.bytes / 1024.0);
+    printf("  encrypted:  %s\n", in.encrypted ? "yes" : "no");
+    printf("  forms:      %s\n", in.has_forms ? "yes" : "no");
+    printf("  tagged:     %s\n", in.tagged ? "yes" : "no");
     pdf_destroy(p); pdf_global_shutdown();
     return 0;
 }
@@ -512,6 +791,7 @@ int main(int argc, char **argv) {
         if (!strcmp(args[i], "-h") || !strcmp(args[i], "--help"))    { os_console_attach(); print_help(); return 0; }
         if (!strcmp(args[i], "-v") || !strcmp(args[i], "--version")) { os_console_attach(); printf("pidi v%s\n", PIDI_VERSION); return 0; }
         if (!strcmp(args[i], "--probe")) { os_console_attach(); return (i + 1 < argn) ? run_probe(args[i + 1]) : (fprintf(stderr, "--probe needs a FILE\n"), 1); }
+        if (!strcmp(args[i], "--info"))  { os_console_attach(); return (i + 1 < argn) ? run_info(args[i + 1])  : (fprintf(stderr, "--info needs a FILE\n"), 1); }
     }
 
     if (!singleinst_acquire()) {
@@ -571,12 +851,15 @@ int main(int argc, char **argv) {
     SetTextureFilter(fSmall.texture, TEXTURE_FILTER_BILINEAR);
 
     pdf_global_init();
-    P = pdf_create();
-    view_init(&V);
-    raster_init(P);
+    g_ndocs = 1; g_active = 0;
+    memset(&g_docs[0], 0, sizeof(Doc));
+    g_docs[0].pdf = pdf_create();
+    view_init(&g_docs[0].view);
+    raster_init();
+    raster_set_tone(CFG.page_tone);
 
-    // open files from argv
-    for (int i = 1; i < argn; i++) if (args[i][0] != '-') { open_path(args[i], NULL); break; }
+    // open files from argv — one tab each
+    for (int i = 1; i < argn; i++) if (args[i][0] != '-') request_open(args[i]);
 
     int shot_frame = getenv("PIDI_SHOT") ? 90 : -1, frame = 0;
     double last_click_t = -1;
@@ -584,10 +867,13 @@ int main(int argc, char **argv) {
     { const char *tq = getenv("PIDI_FIND");
       if (tq && tq[0] && g_have_doc) { snprintf(g_search_query, sizeof g_search_query, "%s", tq); g_panel = PANEL_SEARCH; run_search(); } }
     { const char *tp = getenv("PIDI_PANEL");
-      if (tp) { if (!strcmp(tp, "outline")) g_panel = PANEL_OUTLINE; else if (!strcmp(tp, "thumbs")) g_panel = PANEL_THUMBS; else if (!strcmp(tp, "settings")) g_panel = PANEL_SETTINGS; } }
+      if (tp) { if (!strcmp(tp, "outline")) g_panel = PANEL_OUTLINE; else if (!strcmp(tp, "thumbs")) g_panel = PANEL_THUMBS;
+                else if (!strcmp(tp, "search")) g_panel = PANEL_SEARCH; else if (!strcmp(tp, "settings")) g_panel = PANEL_SETTINGS; } }
+    { const char *tt = getenv("PIDI_TONE"); if (tt) act_set_tone(atoi(tt)); }
+    { const char *tpr = getenv("PIDI_PROPS"); if (tpr && g_have_doc) act_props(); }
     { const char *tc = getenv("PIDI_CTX");
       if (tc && g_have_doc) { g_sel_page = 0; g_sel_a = 70; g_sel_b = 210; g_has_sel = true; g_ctx = true; g_ctx_kind = 0; g_ctx_x = 360; g_ctx_y = 300; } }
-    { const char *qc = getenv("PIDI_QC"); if (qc) { g_confirm = true; g_confirm_action = !strcmp(qc, "open") ? CONFIRM_OPEN : CONFIRM_QUIT; } }
+    { const char *qc = getenv("PIDI_QC"); if (qc) { g_confirm = true; g_confirm_action = !strcmp(qc, "close") ? CONFIRM_CLOSE : CONFIRM_QUIT; g_confirm_tab = g_active; } }
 
     while (!g_quit) {
         double now = GetTime();
@@ -605,25 +891,31 @@ int main(int argc, char **argv) {
           ms.have_doc = g_have_doc; ms.can_undo = g_have_doc && pdf_can_undo(P); ms.has_sel = g_has_sel;
           ms.aot = g_aot; ms.page_shadow = CFG.page_shadow; ms.fullscreen = g_fullscreen; ms.maximized = g_maximized;
           ms.outline_open = g_panel == PANEL_OUTLINE; ms.thumbs_open = g_panel == PANEL_THUMBS;
-          ms.layout_mode = V.mode; ms.fit_mode = V.fit; ms.tool = g_tool;
+          ms.layout_mode = V.mode; ms.fit_mode = V.fit; ms.tool = g_tool; ms.page_tone = CFG.page_tone;
           ms.recent_count = CFG.recent_count;
-          for (int i = 0; i < CFG.recent_count && i < PIDI_MAX_RECENT; i++) ms.recent[i] = CFG.recent[i];
+          for (int i = 0; i < CFG.recent_count && i < PIDI_MAX_RECENT; i++) ms.recent[i] = CFG.recent[i].path;
+          ms.tab_count = g_ndocs; ms.tab_active = g_active;
+          for (int i = 0; i < g_ndocs && i < MAX_TABS; i++)
+              ms.tabs[i] = g_docs[i].open ? g_docs[i].path : "Empty";
           menubar_frame(&ms, menu_click); }
 
         // ---- drag & drop ----
         if (IsFileDropped()) {
             FilePathList d = LoadDroppedFiles();
-            if (d.count > 0) request_open(d.paths[0]);
+            for (unsigned di = 0; di < d.count; di++) request_open(d.paths[di]);
             UnloadDroppedFiles(d);
         }
 
         // ---- layout regions ----
-        float TBH = 44, BBH = 60;
+        // The tab strip only exists once a second document is open, so a single
+        // document keeps the bare two-bar chrome pidi has always had.
+        float TBH = 44, TABH = (g_ndocs > 1 && !g_fullscreen) ? 32.0f : 0.0f, BBH = 60;
+        float topH = TBH + TABH;
         bool panel_open = g_panel != PANEL_NONE;
         float panelW = panel_open ? (float)(W < 760 ? W - 80 : 330) : 0;
-        float canvasX = 0, canvasY = TBH;
-        float canvasW = W - panelW, canvasH = H - TBH - BBH;
-        Rectangle panelR = { (float)W - panelW, TBH, panelW, (float)H - TBH - BBH };
+        float canvasX = 0, canvasY = topH;
+        float canvasW = W - panelW, canvasH = H - topH - BBH;
+        Rectangle panelR = { (float)W - panelW, topH, panelW, (float)H - topH - BBH };
 
         // top bar buttons
         Rectangle openR  = { 14, 9, 26, 26 };
@@ -660,8 +952,20 @@ int main(int argc, char **argv) {
         Rectangle modeR = { tbx, by - 16, 64, 32 };     // layout-mode toggle
         Rectangle toolBtns[5] = { selR, handR, hlR, inkR, noteRb };
 
-        bool over_canvas = mp.y > TBH && mp.y < H - BBH && mp.x < W - panelW;
+        // tab strip geometry (only laid out when the strip is showing)
+        Rectangle tabR[MAX_TABS] = { { 0, 0, 0, 0 } }, tabXR[MAX_TABS] = { { 0, 0, 0, 0 } };
+        if (TABH > 0) {
+            float tabW = ((float)W - 16) / g_ndocs;
+            if (tabW > 210) tabW = 210;
+            for (int i = 0; i < g_ndocs; i++) {
+                tabR[i]  = (Rectangle){ 8 + i * tabW, TBH + 2, tabW - 3, TABH - 6 };
+                tabXR[i] = (Rectangle){ tabR[i].x + tabR[i].width - 22, tabR[i].y + (tabR[i].height - 16) / 2, 16, 16 };
+            }
+        }
+
+        bool over_canvas = mp.y > topH && mp.y < H - BBH && mp.x < W - panelW;
         view_layout(&V, canvasW, canvasH);
+        if (g_have_doc && DOC->want_restore) doc_apply_restore(DOC);
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && (!panel_open || !CheckCollisionPointRec(mp, panelR))) g_search_focus = false;
 
         // ---- window resize (borderless edges) ----
@@ -713,7 +1017,11 @@ int main(int argc, char **argv) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_pw_buf); if (ch >= 32 && n < (int)sizeof g_pw_buf - 1) { g_pw_buf[n] = (char)ch; g_pw_buf[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_pw_buf); if (n) g_pw_buf[n - 1] = 0; }
             if (IsKeyPressed(KEY_ENTER)) open_path(g_pw_path, g_pw_buf);
-            if (IsKeyPressed(KEY_ESCAPE)) g_pw_active = false;
+            // giving up on the password drops the tab that was opened for the file
+            if (IsKeyPressed(KEY_ESCAPE)) { g_pw_active = false; if (!g_have_doc && g_ndocs > 1) tab_close(g_active); }
+        } else if (g_props) {
+            if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER)) g_props = false;
+            if (IsKeyPressed(KEY_D) && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL))) g_props = false;
         } else if (g_goto_active) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_goto_buf); if (ch >= '0' && ch <= '9' && n < (int)sizeof g_goto_buf - 1) { g_goto_buf[n] = (char)ch; g_goto_buf[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_goto_buf); if (n) g_goto_buf[n - 1] = 0; }
@@ -723,14 +1031,14 @@ int main(int argc, char **argv) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_note_buf); if (ch >= 32 && n < (int)sizeof g_note_buf - 1) { g_note_buf[n] = (char)ch; g_note_buf[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_note_buf); if (n) g_note_buf[n - 1] = 0; }
             if (IsKeyPressed(KEY_ENTER)) {
-                if (pdf_annot_note(P, g_note_page, (int)g_note_sx, (int)g_note_sy, (int)g_note_sw, (int)g_note_sh, V.rotate, g_note_dx, g_note_dy, g_note_buf)) { raster_invalidate(g_note_page); osd("Note added"); }
+                if (pdf_annot_note(P, g_note_page, (int)g_note_sx, (int)g_note_sy, (int)g_note_sw, (int)g_note_sh, V.rotate, g_note_dx, g_note_dy, g_note_buf)) { raster_invalidate(P, g_note_page); osd("Note added"); }
                 g_noteinput = false;
             }
             if (IsKeyPressed(KEY_ESCAPE)) g_noteinput = false;
         } else if (g_forminput) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_form_buf); if (ch >= 32 && n < (int)sizeof g_form_buf - 1) { g_form_buf[n] = (char)ch; g_form_buf[n + 1] = 0; } }
             if (IsKeyPressed(KEY_BACKSPACE)) { int n = (int)strlen(g_form_buf); if (n) g_form_buf[n - 1] = 0; }
-            if (IsKeyPressed(KEY_ENTER)) { if (pdf_form_set_text(P, g_form_buf)) { raster_invalidate(g_form_page); osd("Field filled"); } g_forminput = false; }
+            if (IsKeyPressed(KEY_ENTER)) { if (pdf_form_set_text(P, g_form_buf)) { raster_invalidate(P, g_form_page); osd("Field filled"); } g_forminput = false; }
             if (IsKeyPressed(KEY_ESCAPE)) g_forminput = false;
         } else if (g_search_focus) {
             int ch; while ((ch = GetCharPressed())) { int n = (int)strlen(g_search_query); if (ch >= 32 && n < (int)sizeof g_search_query - 1) { g_search_query[n] = (char)ch; g_search_query[n + 1] = 0; } }
@@ -744,6 +1052,9 @@ int main(int argc, char **argv) {
             if (ctrl && IsKeyPressed(KEY_W)) request_close();
             if (ctrl && IsKeyPressed(KEY_F)) act_find();
             if (ctrl && IsKeyPressed(KEY_C)) copy_selection();
+            if (ctrl && IsKeyPressed(KEY_D)) act_props();
+            if (ctrl && IsKeyPressed(KEY_TAB)) act_cycle_tab((IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) ? -1 : 1);
+            if (!ctrl && IsKeyPressed(KEY_N)) act_cycle_tone();
             if (IsKeyPressed(KEY_F3)) search_goto(IsKeyDown(KEY_LEFT_SHIFT) ? -1 : 1);
             if (IsKeyPressed(KEY_V)) act_set_tool(TOOL_SELECT);
             if (IsKeyPressed(KEY_H)) act_set_tool(TOOL_HAND);
@@ -759,8 +1070,8 @@ int main(int argc, char **argv) {
             if (IsKeyPressed(KEY_F11)) toggle_fullscreen();
             if (!ctrl && IsKeyPressed(KEY_O)) act_toggle_panel(PANEL_OUTLINE);
             if (!ctrl && IsKeyPressed(KEY_T)) act_toggle_panel(PANEL_THUMBS);
-            if (IsKeyPressed(KEY_PAGE_DOWN)) view_goto_page(&V, view_current_page(&V) + 1);
-            if (IsKeyPressed(KEY_PAGE_UP))   view_goto_page(&V, view_current_page(&V) - 1);
+            if (IsKeyPressed(KEY_PAGE_DOWN)) { if (ctrl) act_cycle_tab(1);  else view_goto_page(&V, view_current_page(&V) + 1); }
+            if (IsKeyPressed(KEY_PAGE_UP))   { if (ctrl) act_cycle_tab(-1); else view_goto_page(&V, view_current_page(&V) - 1); }
             if (IsKeyPressed(KEY_HOME)) view_goto_page(&V, 0);
             if (IsKeyPressed(KEY_END))  view_goto_page(&V, pdf_page_count(P) - 1);
             if (IsKeyDown(KEY_DOWN))  view_scroll_by(&V, 0,  900 * GetFrameTime());
@@ -779,11 +1090,26 @@ int main(int argc, char **argv) {
             g_outline_scroll -= wheel * 48;
         } else if (wheel != 0 && g_panel == PANEL_THUMBS && CheckCollisionPointRec(mp, panelR)) {
             g_thumb_scroll -= wheel * 90;
+        } else if (wheel != 0 && g_panel == PANEL_SEARCH && CheckCollisionPointRec(mp, panelR)) {
+            g_results_scroll -= wheel * 60;
         }
 
         // ---- clicks on chrome ----
         bool consumed = false;
-        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !g_resizing && !g_moving && !g_pw_active && !g_confirm) {
+        // the properties card is modal — the next click anywhere dismisses it
+        if (g_props && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))) {
+            g_props = false; consumed = true;
+        }
+        // ---- tab strip: click to switch, × or middle-click to close ----
+        if (TABH > 0 && !consumed && !g_confirm && !g_pw_active) {
+            for (int i = 0; i < g_ndocs; i++) {
+                bool onTab = CheckCollisionPointRec(mp, tabR[i]);
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mp, tabXR[i])) { request_close_tab(i); consumed = true; break; }
+                if (IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE) && onTab) { request_close_tab(i); consumed = true; break; }
+                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && onTab) { tab_activate(i); consumed = true; break; }
+            }
+        }
+        if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !consumed && !g_resizing && !g_moving && !g_pw_active && !g_confirm) {
             if (CheckCollisionPointRec(mp, closeR)) { g_close_btn = true; consumed = true; }
             else if (CheckCollisionPointRec(mp, minR)) { MinimizeWindow(); consumed = true; }
             else if (CheckCollisionPointRec(mp, maxR)) { toggle_maximize(); consumed = true; }
@@ -829,7 +1155,7 @@ int main(int argc, char **argv) {
         { bool sc = WindowShouldClose();
           bool osEdge = sc && !g_prev_sc; g_prev_sc = sc;
           bool altf4 = IsKeyPressed(KEY_F4) && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT));
-          if ((g_close_btn || osEdge || altf4) && !g_confirm) { if (g_have_doc && pdf_is_dirty(P)) { g_confirm = true; g_confirm_action = CONFIRM_QUIT; } else g_quit = true; }
+          if ((g_close_btn || osEdge || altf4) && !g_confirm) { if (dirty_tab_count() > 0) { g_confirm = true; g_confirm_action = CONFIRM_QUIT; g_confirm_tab = -1; } else g_quit = true; }
           g_close_btn = false; }
 
         // ---- context menu interaction (open menu eats clicks) ----
@@ -845,11 +1171,11 @@ int main(int argc, char **argv) {
                 if (hit >= 0 && hit < cn) {
                     if (g_ctx_kind == 0) {
                         if (hit == 0) copy_selection();
-                        else if (hit == 1) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(g_sel_page); osd("Highlighted"); g_has_sel = false; } }
-                        else if (hit == 2) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_UNDERLINE, 0x2E6BE0)) { raster_invalidate(g_sel_page); osd("Underlined"); g_has_sel = false; } }
-                        else if (hit == 3) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_STRIKEOUT, 0xD8402A)) { raster_invalidate(g_sel_page); osd("Struck out"); g_has_sel = false; } }
+                        else if (hit == 1) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(P, g_sel_page); osd("Highlighted"); g_has_sel = false; } }
+                        else if (hit == 2) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_UNDERLINE, 0x2E6BE0)) { raster_invalidate(P, g_sel_page); osd("Underlined"); g_has_sel = false; } }
+                        else if (hit == 3) { if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_STRIKEOUT, 0xD8402A)) { raster_invalidate(P, g_sel_page); osd("Struck out"); g_has_sel = false; } }
                         else if (hit == 4) { char sel[4096]; if (pdf_text_extract(P, g_sel_page, g_sel_a, g_sel_b, sel, sizeof sel) > 0) { snprintf(g_search_query, sizeof g_search_query, "%s", sel); g_panel = PANEL_SEARCH; run_search(); } }
-                    } else if (hit == 0) { if (pdf_annot_delete(P, g_ctx_apage, g_ctx_aidx)) { raster_invalidate(g_ctx_apage); osd("Annotation deleted"); } }
+                    } else if (hit == 0) { if (pdf_annot_delete(P, g_ctx_apage, g_ctx_aidx)) { raster_invalidate(P, g_ctx_apage); osd("Annotation deleted"); } }
                 }
                 g_ctx = false; consumed = true;
             }
@@ -903,10 +1229,10 @@ int main(int argc, char **argv) {
         }
         if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && g_press_in_canvas) {
             if (g_selecting && g_has_sel && g_tool == TOOL_HIGHLIGHT) {
-                if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(g_sel_page); osd("Highlighted"); }
+                if (pdf_annot_markup(P, g_sel_page, g_sel_a, g_sel_b, MARKUP_HIGHLIGHT, g_markup_rgb)) { raster_invalidate(P, g_sel_page); osd("Highlighted"); }
                 g_has_sel = false;
             } else if (g_inking) {
-                if (g_ink_n >= 2) { float sx, sy, sw, sh; if (view_page_rect(&V, g_ink_page, &sx, &sy, &sw, &sh) && pdf_annot_ink(P, g_ink_page, g_ink_pts, g_ink_n, (int)(canvasX + sx), (int)(canvasY + sy), (int)sw, (int)sh, V.rotate, g_ink_rgb, 2.5f)) { raster_invalidate(g_ink_page); osd("Ink added"); } }
+                if (g_ink_n >= 2) { float sx, sy, sw, sh; if (view_page_rect(&V, g_ink_page, &sx, &sy, &sw, &sh) && pdf_annot_ink(P, g_ink_page, g_ink_pts, g_ink_n, (int)(canvasX + sx), (int)(canvasY + sy), (int)sw, (int)sh, V.rotate, g_ink_rgb, 2.5f)) { raster_invalidate(P, g_ink_page); osd("Ink added"); } }
                 g_inking = false; g_ink_n = 0;
             } else if (!g_panning && !g_has_sel && g_tool != TOOL_INK) {
                 Rectangle pr; int pg = page_at(canvasX, canvasY, mp, &pr);
@@ -915,7 +1241,7 @@ int main(int argc, char **argv) {
                     if (pdf_has_forms(P) && (g_tool == TOOL_SELECT || g_tool == TOOL_HAND)) {
                         char fv[1024]; int ft = pdf_form_field_at(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y, fv, sizeof fv);
                         if (ft == PDF_FIELD_TEXT) { pdf_form_click(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y); g_forminput = true; snprintf(g_form_buf, sizeof g_form_buf, "%s", fv); g_form_page = pg; g_form_dx = (int)mp.x; g_form_dy = (int)mp.y; handled = 1; }
-                        else if (ft == PDF_FIELD_BUTTON) { pdf_form_click(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y); raster_invalidate(pg); osd("Field updated"); handled = 1; }
+                        else if (ft == PDF_FIELD_BUTTON) { pdf_form_click(P, pg, (int)pr.x, (int)pr.y, (int)pr.width, (int)pr.height, V.rotate, (int)mp.x, (int)mp.y); raster_invalidate(P, pg); osd("Field updated"); handled = 1; }
                     }
                     if (!handled) {
                         if (now - last_click_t < 0.32) { toggle_fullscreen(); last_click_t = -1; }
@@ -957,8 +1283,11 @@ int main(int argc, char **argv) {
                 g_searching = false;
                 int cnt = pdf_search_count(P);
                 if (cnt > 0 && g_search_cur < 0) search_goto(1);
+                snips_build();
                 osd("%d match%s", cnt, cnt == 1 ? "" : "es");
             }
+        } else if (g_panel == PANEL_SEARCH && g_have_doc && g_search_query[0] && snips_stale()) {
+            snips_build();   // results survive a tab switch; their snippets don't
         }
 
         // ====== DRAW ======
@@ -966,26 +1295,26 @@ int main(int argc, char **argv) {
         ClearBackground(BG1);
 
         // ---- page canvas ----
-        BeginScissorMode(0, (int)TBH, (int)canvasW, (int)canvasH);
+        BeginScissorMode(0, (int)canvasY, (int)canvasW, (int)canvasH);
         if (!g_have_doc) {
-            DrawRectangleGradientV(0, (int)TBH, (int)canvasW, (int)canvasH, BG0, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 50, TBH + canvasH / 2 - 86, 100, 116 }, 0.18f, 16, ACCENT);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 60, 56, 12 }, 0.5f, 6, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 36, 56, 10 }, 0.5f, 6, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, TBH + canvasH / 2 - 14, 34, 10 }, 0.5f, 6, BG1);
+            DrawRectangleGradientV(0, (int)canvasY, (int)canvasW, (int)canvasH, BG0, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 50, canvasY + canvasH / 2 - 86, 100, 116 }, 0.18f, 16, ACCENT);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 60, 56, 12 }, 0.5f, 6, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 36, 56, 10 }, 0.5f, 6, BG1);
+            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 14, 34, 10 }, 0.5f, 6, BG1);
             const char *t1 = "Drop a PDF to begin";
             Vector2 m1 = MeasureTextEx(fBig, t1, 40, 0.3f);
-            DrawTextEx(fBig, t1, (Vector2){ (canvasW - m1.x) / 2, TBH + canvasH / 2 + 50 }, 40, 0.3f, TXT);
+            DrawTextEx(fBig, t1, (Vector2){ (canvasW - m1.x) / 2, canvasY + canvasH / 2 + 50 }, 40, 0.3f, TXT);
             const char *t2 = "or press Ctrl+O / the + button to open";
             Vector2 m2 = MeasureTextEx(fSmall, t2, 19, 0.3f);
-            DrawTextEx(fSmall, t2, (Vector2){ (canvasW - m2.x) / 2, TBH + canvasH / 2 + 102 }, 19, 0.3f, MUT);
+            DrawTextEx(fSmall, t2, (Vector2){ (canvasW - m2.x) / 2, canvasY + canvasH / 2 + 102 }, 19, 0.3f, MUT);
         } else {
             int f, l; view_visible(&V, &f, &l);
             for (int i = f; i <= l; i++) {
                 float sx, sy, sw, sh; if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
                 Rectangle r = { canvasX + sx, canvasY + sy, sw, sh };
                 if (CFG.page_shadow) DrawRectangleRounded((Rectangle){ r.x + 3, r.y + 5, r.width, r.height }, 0.012f, 6, alpha(BLACK, 90));
-                Texture2D *t = raster_get(i);
+                Texture2D *t = raster_get(P, i);
                 if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, r, (Vector2){ 0, 0 }, 0, WHITE);
                 else { DrawRectangleRec(r, PAGEBG); char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1); Vector2 mw = MeasureTextEx(fSmall, pn, 20, 0); DrawTextEx(fSmall, pn, (Vector2){ r.x + r.width / 2 - mw.x / 2, r.y + r.height / 2 }, 20, 0, alpha(MUT, 120)); }
                 // search match highlights (matches are page-sorted)
@@ -1038,6 +1367,33 @@ int main(int argc, char **argv) {
         Color ccl = CheckCollisionPointRec(mp, closeR) ? (Color){ 235, 110, 90, 255 } : MUT;
         DrawLineEx((Vector2){ closeR.x + 7, closeR.y + 7 }, (Vector2){ closeR.x + 19, closeR.y + 19 }, 1.8f, ccl);
         DrawLineEx((Vector2){ closeR.x + 19, closeR.y + 7 }, (Vector2){ closeR.x + 7, closeR.y + 19 }, 1.8f, ccl);
+
+        // ---- tab strip ----
+        if (TABH > 0) {
+            DrawRectangle(0, (int)TBH, W, (int)TABH, alpha(BG1, 220));
+            DrawRectangle(0, (int)(TBH + TABH) - 1, W, 1, alpha(WHITE, 12));
+            for (int i = 0; i < g_ndocs; i++) {
+                Rectangle t = tabR[i];
+                bool act = (i == g_active), hov = CheckCollisionPointRec(mp, t);
+                bool dty = g_docs[i].open && pdf_is_dirty(g_docs[i].pdf);
+                if (act)      DrawRectangleRounded(t, 0.28f, 6, alpha(ACCENT, 34));
+                else if (hov) DrawRectangleRounded(t, 0.28f, 6, alpha(WHITE, 12));
+                if (act) DrawRectangleRounded((Rectangle){ t.x + 8, t.y + t.height - 3, t.width - 16, 2 }, 1, 4, ACCENT);
+                const char *nm = g_docs[i].open ? GetFileName(g_docs[i].path) : "Empty";
+                float room = t.width - 22 - (dty ? 12 : 0);
+                draw_fit(fSmall, nm, (Vector2){ t.x + 11, t.y + 5 }, 15, 0.1f, act ? TXT : MUT, room > 10 ? room : 10);
+                if (dty) DrawCircleV((Vector2){ t.x + t.width - 30, t.y + t.height / 2 }, 3, ACCENT);
+                // close ×, shown on the active tab or under the pointer
+                if (act || hov) {
+                    bool hx = CheckCollisionPointRec(mp, tabXR[i]);
+                    Vector2 c0 = { tabXR[i].x + 8, tabXR[i].y + 8 };
+                    Color xc = hx ? (Color){ 235, 110, 90, 255 } : alpha(MUT, 190);
+                    if (hx) DrawCircleV(c0, 8, alpha(WHITE, 16));
+                    DrawLineEx((Vector2){ c0.x - 4, c0.y - 4 }, (Vector2){ c0.x + 4, c0.y + 4 }, 1.6f, xc);
+                    DrawLineEx((Vector2){ c0.x + 4, c0.y - 4 }, (Vector2){ c0.x - 4, c0.y + 4 }, 1.6f, xc);
+                }
+            }
+        }
 
         // ---- bottom bar ----
         DrawRectangleGradientV(0, (int)(H - BBH - 16), W, 16, alpha(BG1, 0), alpha(BG1, 235));
@@ -1122,7 +1478,7 @@ int main(int argc, char **argv) {
                         // request + draw a small raster for the thumb
                         int rw = (int)tw, rh = (int)th;
                         raster_request(P, i, rw, rh, V.rotate, 500 + abs(i - curPage));
-                        Texture2D *t = raster_get(i);
+                        Texture2D *t = raster_get(P, i);
                         if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, tr, (Vector2){ 0, 0 }, 0, WHITE);
                         else DrawRectangleRec(tr, PAGEBG);
                         char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1);
@@ -1178,28 +1534,84 @@ int main(int argc, char **argv) {
                     DrawTextEx(fSmall, opts[oi], (Vector2){ px + 28, yy }, 15, 0.2f, TXT);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (oi == 0) g_search_case = !g_search_case; else g_search_word = !g_search_word; run_search(); consumed = true; }
                 }
+                py += 76;
+                // ---- results list: page number + a line of context per match ----
+                DrawRectangle((int)px, (int)py - 10, (int)iw, 1, alpha(WHITE, 14));
+                float listTop = py, listBot = panelR.y + panelR.height;
+                const float RH = 46;
+                if (g_snip_n == 0 && cnt > 0 && !g_searching)
+                    DrawTextEx(fSmall, "Collecting context…", (Vector2){ px, listTop + 6 }, 15, 0.2f, MUT);
+                float ry = listTop - g_results_scroll;
+                for (int i = 0; i < g_snip_n; i++) {
+                    if (ry + RH > listTop - 2 && ry < listBot) {
+                        Rectangle row = { panelR.x + 4, ry, panelR.width - 8, RH - 4 };
+                        bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
+                        bool cur = (i == g_search_cur);
+                        if (cur)      DrawRectangleRounded(row, 0.2f, 5, alpha(ACCENT, 30));
+                        else if (hov) DrawRectangleRounded(row, 0.2f, 5, alpha(WHITE, 12));
+                        char pl[24]; snprintf(pl, sizeof pl, "p.%d", g_snip_page[i] + 1);
+                        DrawTextEx(fSmall, pl, (Vector2){ px, ry + 5 }, 13, 0.2f, cur ? ACCENT : alpha(MUT, 200));
+                        draw_fit(fSmall, g_snip_txt[i], (Vector2){ px, ry + 21 }, 14, 0.1f, cur ? TXT : alpha(TXT, 200), iw);
+                        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                            g_search_cur = i;
+                            int pg2; if (pdf_search_get(P, i, &pg2, NULL, NULL)) view_goto_page(&V, pg2);
+                            consumed = true;
+                        }
+                    }
+                    ry += RH;
+                }
+                float maxrs = g_snip_n * RH - (listBot - listTop);
+                g_results_scroll = clampf(g_results_scroll, 0, maxrs > 0 ? maxrs : 0);
+                if (g_snip_n >= SNIP_MAX)
+                    DrawTextEx(fSmall, "first 400 shown", (Vector2){ px, listBot - 18 }, 12, 0.2f, alpha(MUT, 170));
             } else if (g_panel == PANEL_SETTINGS) {
-                const char *labels[3] = { "Always on top", "Page shadow", "Hisashi menubar" };
-                bool st[3] = { g_aot, CFG.page_shadow, CFG.hisashi_menubar };
-                for (int i = 0; i < 3; i++) {
+                const char *labels[4] = { "Always on top", "Page shadow", "Resume reading position", "Hisashi menubar" };
+                bool st[4] = { g_aot, CFG.page_shadow, CFG.resume, CFG.hisashi_menubar };
+                for (int i = 0; i < 4; i++) {
                     float yy = py + i * 44;
                     Rectangle row = { px - 4, yy - 4, iw + 8, 38 };
                     bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
                     if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
-                    DrawTextEx(fSmall, labels[i], (Vector2){ px, yy + 4 }, 17, 0.2f, TXT);
+                    draw_fit(fSmall, labels[i], (Vector2){ px, yy + 4 }, 17, 0.2f, TXT, iw - 62);
                     float tx = panelR.x + panelR.width - 64;
                     DrawRectangleRounded((Rectangle){ tx, yy, 46, 24 }, 1, 8, st[i] ? ACCENT : TRK);
                     scircle(st[i] ? tx + 46 - 12 : tx + 12, yy + 12, 9, st[i] ? BG1 : alpha(TXT, 210));
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (i == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
                         else if (i == 1) CFG.page_shadow = !CFG.page_shadow;
+                        else if (i == 2) CFG.resume = !CFG.resume;
                         else { CFG.hisashi_menubar = !CFG.hisashi_menubar; menubar_set_enabled(CFG.hisashi_menubar); }
                         consumed = true;
                     }
-                    if (i == 2) {   // the menubar row carries a live status line
+                    if (i == 3) {   // the menubar row carries a live status line
                         const char *status = !CFG.hisashi_menubar ? "off" : menubar_connected() ? "connected" : "waiting for Hisashi";
                         DrawTextEx(fSmall, status, (Vector2){ px, yy + 24 }, 12, 0.2f, alpha(MUT, 200));
                     }
+                }
+                // ---- page tone ----
+                float ty = py + 4 * 44 + 18;
+                DrawTextEx(fSmall, "PAGE TONE", (Vector2){ px, ty }, 13, 2.0f, ACCENT);
+                ty += 24;
+                float cw = (iw - 18) / 4;
+                for (int t = 0; t < 4; t++) {
+                    Rectangle chip = { px + t * (cw + 6), ty, cw, 28 };
+                    bool sel = (CFG.page_tone == t), hov = CheckCollisionPointRec(mp, chip) && CheckCollisionPointRec(mp, panelR);
+                    if (sel) DrawRectangleRounded(chip, 0.4f, 8, alpha(ACCENT, 42));
+                    DrawRectangleRoundedLines(chip, 0.4f, 8, sel ? ACCENT : alpha(MUT, hov ? 170 : 90));
+                    const char *tn2 = tone_name(t);
+                    Vector2 tm = MeasureTextEx(fSmall, tn2, 14, 0.2f);
+                    DrawTextEx(fSmall, tn2, (Vector2){ chip.x + (chip.width - tm.x) / 2, chip.y + 7 }, 14, 0.2f, sel ? ACCENT : (hov ? TXT : MUT));
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act_set_tone(t); consumed = true; }
+                }
+                DrawTextEx(fSmall, "N cycles the tone", (Vector2){ px, ty + 34 }, 12, 0.2f, alpha(MUT, 190));
+                // ---- document properties ----
+                if (g_have_doc) {
+                    Rectangle pb = { px, ty + 62, iw, 32 };
+                    bool hov = CheckCollisionPointRec(mp, pb) && CheckCollisionPointRec(mp, panelR);
+                    DrawRectangleRoundedLines(pb, 0.35f, 8, hov ? ACCENT : alpha(MUT, 110));
+                    DrawTextEx(fSmall, "Document properties", (Vector2){ pb.x + 12, pb.y + 8 }, 15, 0.2f, hov ? ACCENT : TXT);
+                    DrawTextEx(fSmall, "Ctrl+D", (Vector2){ pb.x + pb.width - 54, pb.y + 9 }, 13, 0.2f, alpha(MUT, 180));
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act_props(); consumed = true; }
                 }
                 DrawTextEx(fSmall, "pidi v" PIDI_VERSION "  ·  PDFium + raylib", (Vector2){ px, panelR.y + panelR.height - 30 }, 14, 0.2f, alpha(MUT, 200));
             }
@@ -1219,7 +1631,7 @@ int main(int argc, char **argv) {
             float k = clampf((float)((g_note_until - now) / 0.5), 0, 1);
             Vector2 mw = MeasureTextEx(fSmall, g_note, 17, 0.2f);
             float bw = mw.x + 38, bh = 46;
-            float nx = (panel_open ? panelR.x : (float)W) - bw - 16, ny = TBH + 14;
+            float nx = (panel_open ? panelR.x : (float)W) - bw - 16, ny = topH + 14;
             DrawRectangleRounded((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, alpha(BG0, (unsigned char)(240 * k)));
             DrawRectangleRounded((Rectangle){ nx, ny + 8, 4, bh - 16 }, 1, 4, alpha(ACCENT, (unsigned char)(255 * k)));
             draw_fit(fSmall, g_note, (Vector2){ nx + 16, ny + (bh - mw.y) / 2 }, 17, 0.2f, alpha(TXT, (unsigned char)(255 * k)), bw - 28);
@@ -1288,6 +1700,48 @@ int main(int argc, char **argv) {
             DrawTextEx(fSmall, "Enter = unlock      Esc = cancel", (Vector2){ mx + 26, myy + 134 }, 14, 0.2f, MUT);
         }
 
+        // ---- document properties ----
+        if (g_props && g_have_doc) {
+            DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
+            const PdfInfo *pi = &g_pinfo;
+            const char *lab[16]; char val[16][400]; int rn = 0;
+            #define PROW(l, ...) do { if (rn < 16) { lab[rn] = (l); snprintf(val[rn], sizeof val[rn], __VA_ARGS__); rn++; } } while (0)
+            PROW("Title", "%.300s", pi->title);
+            if (pi->author[0])   PROW("Author",   "%.300s", pi->author);
+            if (pi->subject[0])  PROW("Subject",  "%.300s", pi->subject);
+            if (pi->keywords[0]) PROW("Keywords", "%.300s", pi->keywords);
+            if (pi->created[0])  PROW("Created",  "%.60s", pi->created);
+            if (pi->modified[0]) PROW("Modified", "%.60s", pi->modified);
+            PROW("Pages", "%d", pi->pages);
+            PROW("Page size", "%.0f \xC3\x97 %.0f pt   ·   %.1f \xC3\x97 %.1f in",
+                 pi->page_w, pi->page_h, pi->page_w / 72.0f, pi->page_h / 72.0f);
+            if (pi->version) PROW("PDF version", "%d.%d", pi->version / 10, pi->version % 10);
+            PROW("File size", "%.1f KB", pi->bytes / 1024.0);
+            if (pi->creator[0])  PROW("Creator",  "%.300s", pi->creator);
+            if (pi->producer[0]) PROW("Producer", "%.300s", pi->producer);
+            PROW("Security", "%s", pi->encrypted ? "Encrypted" : "None");
+            if (pi->has_forms) PROW("Forms", "Fillable AcroForm");
+            if (pi->tagged)    PROW("Tagged", "Yes (accessible structure)");
+            PROW("File", "%.360s", g_file);
+            #undef PROW
+
+            const float rowh = 26, labw = 116;
+            float cwid = (float)W - 120; if (cwid > 620) cwid = 620; if (cwid < 360) cwid = 360;
+            float chh = 74 + rn * rowh + 30;
+            float cx = (W - cwid) / 2, cy = (H - chh) / 2; if (cy < 12) cy = 12;
+            DrawRectangleRounded((Rectangle){ cx + 3, cy + 5, cwid, chh }, 0.05f, 12, alpha(BLACK, 110));
+            DrawRectangleRounded((Rectangle){ cx, cy, cwid, chh }, 0.05f, 12, PANELC);
+            DrawRectangleRoundedLines((Rectangle){ cx, cy, cwid, chh }, 0.05f, 12, alpha(ACCENT, 100));
+            DrawTextEx(fUI, "Document properties", (Vector2){ cx + 26, cy + 22 }, 22, 0.3f, TXT);
+            DrawRectangle((int)(cx + 26), (int)(cy + 58), (int)(cwid - 52), 1, alpha(WHITE, 16));
+            for (int i = 0; i < rn; i++) {
+                float ry2 = cy + 74 + i * rowh;
+                DrawTextEx(fSmall, lab[i], (Vector2){ cx + 26, ry2 }, 15, 0.2f, alpha(MUT, 220));
+                draw_fit(fSmall, val[i], (Vector2){ cx + 26 + labw, ry2 }, 15, 0.2f, TXT, cwid - 52 - labw);
+            }
+            DrawTextEx(fSmall, "Esc or click to close", (Vector2){ cx + 26, cy + chh - 26 }, 13, 0.2f, alpha(MUT, 190));
+        }
+
         // ---- unsaved-changes modal ----
         if (g_confirm) {
             DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
@@ -1295,14 +1749,28 @@ int main(int argc, char **argv) {
             DrawRectangleRounded((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, PANELC);
             DrawRectangleRoundedLines((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, alpha(ACCENT, 100));
             DrawTextEx(fUI, "Unsaved changes", (Vector2){ mx + 26, myy + 24 }, 24, 0.3f, TXT);
-            const char *q = (g_confirm_action == CONFIRM_OPEN) ? "Save changes before opening another file?" : "Save changes before closing?";
+            int ndirty = dirty_tab_count();
+            bool closing = (g_confirm_action == CONFIRM_CLOSE);
+            const char *q = closing ? "Save changes before closing this tab?" : "Save changes before quitting?";
             draw_fit(fSmall, q, (Vector2){ mx + 26, myy + 60 }, 16, 0.2f, MUT, mwid - 52);
-            draw_fit(fSmall, GetFileName(g_file), (Vector2){ mx + 26, myy + 86 }, 16, 0.2f, alpha(TXT, 210), mwid - 52);
+            char who[700];
+            if (closing) {
+                int ct = (g_confirm_tab >= 0 && g_confirm_tab < g_ndocs) ? g_confirm_tab : g_active;
+                snprintf(who, sizeof who, "%s", GetFileName(g_docs[ct].path));
+            } else if (ndirty > 1) {
+                snprintf(who, sizeof who, "%d documents have unsaved edits", ndirty);
+            } else {
+                who[0] = 0;
+                for (int i = 0; i < g_ndocs; i++)
+                    if (g_docs[i].open && pdf_is_dirty(g_docs[i].pdf)) { snprintf(who, sizeof who, "%s", GetFileName(g_docs[i].path)); break; }
+            }
+            draw_fit(fSmall, who, (Vector2){ mx + 26, myy + 86 }, 16, 0.2f, alpha(TXT, 210), mwid - 52);
             bool hs = CheckCollisionPointRec(mp, qcSaveR), hd = CheckCollisionPointRec(mp, qcDontR), hc = CheckCollisionPointRec(mp, qcCancR);
             Color warn = { 235, 110, 90, 255 };
+            const char *saveLbl = (!closing && ndirty > 1) ? "Save all" : "Save";
             DrawRectangleRounded(qcSaveR, 0.4f, 8, hs ? ACCENT : alpha(ACCENT, 185));
-            Vector2 ms = MeasureTextEx(fSmall, "Save", 17, 0.2f);
-            DrawTextEx(fSmall, "Save", (Vector2){ qcSaveR.x + (qcSaveR.width - ms.x) / 2, qcSaveR.y + 8 }, 17, 0.2f, BG1);
+            Vector2 ms = MeasureTextEx(fSmall, saveLbl, 17, 0.2f);
+            DrawTextEx(fSmall, saveLbl, (Vector2){ qcSaveR.x + (qcSaveR.width - ms.x) / 2, qcSaveR.y + 8 }, 17, 0.2f, BG1);
             DrawRectangleRoundedLines(qcDontR, 0.4f, 8, hd ? warn : alpha(MUT, 130));
             Vector2 md = MeasureTextEx(fSmall, "Don't save", 16, 0.2f);
             DrawTextEx(fSmall, "Don't save", (Vector2){ qcDontR.x + (qcDontR.width - md.x) / 2, qcDontR.y + 9 }, 16, 0.2f, hd ? warn : TXT);
@@ -1319,13 +1787,17 @@ int main(int argc, char **argv) {
 
     // persist + cleanup
     CFG.always_on_top = g_aot; CFG.layout_mode = V.mode; CFG.fit_mode = V.fit;
+    for (int i = 0; i < g_ndocs; i++) doc_remember_pos(&g_docs[i]);   // every tab, not just the active one
     if (!g_maximized && !g_fullscreen) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
     config_save(&CFG);
 
     menubar_shutdown();
     raster_shutdown();
-    pdf_destroy(P);
-    view_free(&V);
+    for (int i = 0; i < g_ndocs; i++) {
+        pdf_destroy(g_docs[i].pdf); g_docs[i].pdf = NULL;
+        view_free(&g_docs[i].view);
+        free(g_docs[i].pw); free(g_docs[i].ph); g_docs[i].pw = g_docs[i].ph = NULL;
+    }
     pdf_global_shutdown();
     UnloadFont(fBig); UnloadFont(fUI); UnloadFont(fSmall);
     CloseWindow();

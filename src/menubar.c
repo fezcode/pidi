@@ -41,10 +41,15 @@ static uint32_t fingerprint(const MenubarState *s) {
     #define FNV(b) (h = (h ^ (uint32_t)(unsigned char)(b)) * 16777619u)
     const int fields[] = { s->have_doc, s->can_undo, s->has_sel, s->aot, s->page_shadow,
                            s->fullscreen, s->maximized, s->outline_open, s->thumbs_open,
-                           s->layout_mode, s->fit_mode, s->tool, s->recent_count };
+                           s->layout_mode, s->fit_mode, s->page_tone, s->tool, s->recent_count,
+                           s->tab_count, s->tab_active };
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) { FNV(fields[i]); FNV(fields[i] >> 8); }
     for (int i = 0; i < s->recent_count && i < PIDI_MAX_RECENT; i++) {
         for (const char *p = s->recent[i]; p && *p; p++) FNV(*p);
+        FNV('\n');
+    }
+    for (int i = 0; i < s->tab_count && i < PIDI_MAX_TABS; i++) {
+        for (const char *p = s->tabs[i]; p && *p; p++) FNV(*p);
         FNV('\n');
     }
     #undef FNV
@@ -88,11 +93,12 @@ static void publish(const MenubarState *s) {
         }
     }
     PUT(" -\n");
-    PUT(" file.close|Close|Ctrl+W|%s\n", doc);
+    PUT(" file.close|Close Tab|Ctrl+W|%s\n", doc);
     PUT(" -\n");
     PUT(" file.save|Save|Ctrl+S|%s\n", doc);
     PUT(" file.saveas|Save As…|Ctrl+Shift+S|%s\n", doc);
     PUT(" -\n");
+    PUT(" file.props|Properties…|Ctrl+D|%s\n", doc);
     PUT(" file.print|Print…|Ctrl+P|%s\n", doc);
     PUT(" -\n");
     PUT(" file.quit|Quit|Alt+F4\n");
@@ -119,6 +125,12 @@ static void publish(const MenubarState *s) {
     PUT(" -\n");
     PUT(" view.rotate|Rotate Clockwise||%s\n", doc);
     PUT(" view.shadow|Page Shadow||%s\n", RADIO(s->page_shadow));
+    PUT(" -\n");
+    PUT(" view.tone|Page Tone|>\n");
+    PUT("  view.tone.day|Day|N|%s\n",   RADIO(s->page_tone == 0));
+    PUT("  view.tone.night|Night||%s\n", RADIO(s->page_tone == 1));
+    PUT("  view.tone.sepia|Sepia||%s\n", RADIO(s->page_tone == 2));
+    PUT("  view.tone.dim|Dim||%s\n",     RADIO(s->page_tone == 3));
     PUT(" -\n");
     PUT(" view.outline|Outline|O|%s\n", RADIO(s->outline_open));
     PUT(" view.thumbs|Thumbnails|T|%s\n", RADIO(s->thumbs_open));
@@ -147,6 +159,17 @@ static void publish(const MenubarState *s) {
     PUT(" win.minimize|Minimize\n");
     PUT(" win.maximize|%s\n", s->maximized ? "Restore" : "Maximize");
     PUT(" win.aot|Always on Top||%s\n", RADIO(s->aot));
+    if (s->tab_count > 1) {
+        PUT(" -\n");
+        PUT(" win.nexttab|Next Tab|Ctrl+Tab\n");
+        PUT(" win.prevtab|Previous Tab|Ctrl+Shift+Tab\n");
+        PUT(" -\n");
+        for (int i = 0; i < s->tab_count && i < PIDI_MAX_TABS; i++) {
+            char label[256];
+            dsl_label(label, sizeof label, file_name(s->tabs[i]));
+            PUT(" tab.%d|%s||%s\n", i, label, RADIO(i == s->tab_active));
+        }
+    }
     #undef RADIO
     #undef PUT
 
