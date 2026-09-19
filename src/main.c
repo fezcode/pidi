@@ -3,6 +3,7 @@
 // Borderless + resizable, warm-dark + gold, page canvas with async rasterised
 // pages, outline/thumbnail/search panels, multi-mode layout, and Adobe-like keys.
 #include "raylib.h"
+#include "icon.h"
 
 #include "pdf.h"
 #include "view.h"
@@ -540,17 +541,18 @@ int main(int argc, char **argv) {
     if (CFG.has_win) SetWindowPosition(CFG.win_x, CFG.win_y);
     if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST);
 
-    // app/taskbar icon — gold rounded square + page mark
+    // Match the executable icon at title-bar, taskbar and Alt-Tab sizes.
     {
-        RenderTexture2D it = LoadRenderTexture(64, 64);
-        BeginTextureMode(it); ClearBackground(BLANK);
-        DrawRectangleRounded((Rectangle){ 6, 4, 52, 56 }, 0.25f, 16, ACCENT);
-        DrawRectangleRounded((Rectangle){ 18, 16, 28, 8 }, 0.5f, 6, BG1);
-        DrawRectangleRounded((Rectangle){ 18, 30, 28, 6 }, 0.5f, 6, BG1);
-        DrawRectangleRounded((Rectangle){ 18, 42, 18, 6 }, 0.5f, 6, BG1);
-        EndTextureMode();
-        Image ico = LoadImageFromTexture(it.texture); ImageFlipVertical(&ico);
-        SetWindowIcon(ico); UnloadImage(ico); UnloadRenderTexture(it);
+        static const int sizes[] = { 16, 24, 32, 48, 64 };
+        Image icons[sizeof(sizes) / sizeof(sizes[0])];
+        const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
+        for (int i = 0; i < count; i++) {
+            icons[i] = (Image){ MemAlloc(sizes[i] * sizes[i] * 4), sizes[i], sizes[i],
+                                1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+            icon_render_rgba(icons[i].data, sizes[i]);
+        }
+        SetWindowIcons(icons, count);
+        for (int i = 0; i < count; i++) UnloadImage(icons[i]);
     }
 
     // fonts (loaded large, drawn small + bilinear → crisp without an SS target)
