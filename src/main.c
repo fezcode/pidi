@@ -1,6 +1,6 @@
 // pidi — a resizable, native PDF reader in the visual style of tivi/Timp.
 // raylib for the window/UI/GPU; PDFium (pdf.c) for parse/render/text/search/forms.
-// Borderless + resizable, warm-dark + gold, page canvas with async rasterised
+// Borderless + resizable, cool graphite + blue, page canvas with async rasterised
 // pages, outline/thumbnail/search panels, multi-mode layout, and Adobe-like keys.
 #include "raylib.h"
 #include "icon.h"
@@ -20,37 +20,78 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define PIDI_VERSION "0.3.1"
+#define GX_IMPLEMENTATION
+#include "gx.h"
+
+#define PIDI_VERSION "0.4.0"
 #define OVERSAMPLE 2.0f
 #define RENDER_CAP 3200
 
-// ---------- palette (tivi warm dark + gold) ----------
-static const Color BG0    = {  18,  16,  13, 255 };
-static const Color BG1    = {   8,   7,   5, 255 };
-static const Color PANELC = {  24,  21,  17, 244 };
-static const Color TXT    = { 236, 227, 207, 255 };
-static const Color MUT    = { 150, 139, 114, 255 };
-static const Color TRK    = {  60,  54,  42, 255 };
-static const Color ACCENT = { 201, 164,  90, 255 };
+// ---------- palette (cool graphite + soft blue; lifted well off black) ----------
+static const Color BG0    = {  40,  44,  52, 255 };
+static const Color BG1    = {  29,  32,  39, 255 };
+static const Color PANELC = {  36,  40,  48, 248 };
+static const Color TXT    = { 236, 239, 244, 255 };
+static const Color MUT    = { 150, 159, 173, 255 };
+static const Color TRK    = {  66,  72,  84, 255 };
+static const Color ACCENT = { 122, 178, 255, 255 };
 static const Color PAGEBG = { 250, 248, 244, 255 };
+static const Color WARN   = { 240, 112,  96, 255 };
 
-static Font fBig, fUI, fSmall;
+enum { fBig = GX_SEMIBOLD, fUI = GX_REGULAR, fSmall = GX_REGULAR };
+static bool g_shot = false;   // PIDI_SHOT: render offscreen into a PNG, touch nothing on disk
 
 // ---------- helpers ----------
 static Color alpha(Color c, unsigned char a) { c.a = a; return c; }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static void scircle(float cx, float cy, float r, Color c) {
-    int segs = (int)(r * 4.0f); if (segs < 48) segs = 48; if (segs > 256) segs = 256;
-    DrawCircleSector((Vector2){ cx, cy }, r, 0, 360, segs, c);
+// Rounded rect by raylib-style roundness (0..1 of the shorter side), and its 1px outline.
+static void rr(Rectangle r, float roundness, Color c) {
+    gx_rrect(r, roundness * fminf(r.width, r.height) * 0.5f, c);
+}
+static void rr_line(Rectangle r, float roundness, Color c) {
+    gx_rrect_line(r, roundness * fminf(r.width, r.height) * 0.5f, 1.0f, c);
+}
+// Text centred in a box, both ways (Segoe's caps sit a touch above the em centre).
+static void text_center(int f, const char *t, Rectangle box, float size, float sp, Color c) {
+    Vector2 m = gx_measure(f, t, size, sp);
+    gx_text(f, t, (Vector2){ box.x + (box.width - m.x) / 2, box.y + (box.height - size) / 2 - size * 0.06f }, size, sp, c);
+}
+static void ic_cross(float cx, float cy, float k, float th, Color c) {
+    gx_line_round((Vector2){ cx - k, cy - k }, (Vector2){ cx + k, cy + k }, th, c);
+    gx_line_round((Vector2){ cx + k, cy - k }, (Vector2){ cx - k, cy + k }, th, c);
+}
+// Switch: the knob is inset evenly, so it stays concentric with the track's ends.
+static void draw_toggle(float x, float y, bool on) {
+    gx_rrect((Rectangle){ x, y, 44, 24 }, 12, on ? ACCENT : TRK);
+    gx_circle(on ? x + 44 - 12 : x + 12, y + 12, 9, on ? BG1 : alpha(TXT, 215));
+}
+// A floating card: soft shadow, fill, hairline border — one radius for all three.
+static void card(Rectangle r, float radius, Color border) {
+    gx_shadow(r, radius, 28, 0, 8, alpha(BLACK, 120));
+    gx_rrect_box(r, radius, alpha(PANELC, 255), 1.0f, border);
+}
+// UI scale: logical units -> device pixels (the monitor's DPI scale on Windows;
+// PIDI_UI_SCALE overrides).
+static float ui_scale(void) {
+    static float forced = -1;
+    if (forced < 0) { const char *e = getenv("PIDI_UI_SCALE"); forced = e ? (float)atof(e) : 0; }
+    if (forced >= 0.5f) return forced > 4 ? 4 : forced;
+#ifdef _WIN32
+    float d = GetWindowScaleDPI().x;
+    return d < 1 ? 1 : d > 4 ? 4 : d;
+#else
+    return 1.0f;
+#endif
 }
 
-static void draw_fit(Font f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
+static void draw_fit(int f, const char *txt, Vector2 pos, float size, float sp, Color c, float maxw) {
     char buf[1024]; snprintf(buf, sizeof buf, "%s", txt);
-    if (MeasureTextEx(f, buf, size, sp).x <= maxw) { DrawTextEx(f, buf, pos, size, sp, c); return; }
+    if (gx_measure(f, buf, size, sp).x <= maxw) { gx_text(f, buf, pos, size, sp, c); return; }
     for (int n = (int)strlen(buf); n > 1; n--) {
+        while (n > 1 && ((unsigned char)buf[n - 1] & 0xC0) == 0x80) n--;   // never cut a UTF-8 sequence in half
         buf[n - 1] = 0; char tmp[1032]; snprintf(tmp, sizeof tmp, "%s…", buf);
-        if (MeasureTextEx(f, tmp, size, sp).x <= maxw) { DrawTextEx(f, tmp, pos, size, sp, c); return; }
+        if (gx_measure(f, tmp, size, sp).x <= maxw) { gx_text(f, tmp, pos, size, sp, c); return; }
     }
 }
 
@@ -58,104 +99,103 @@ static float IT = 2.0f;   // icon stroke thickness
 
 // ---------- vector icons ----------
 static void ic_chev_left(float cx, float cy, float r, Color c) {
-    DrawLineEx((Vector2){ cx + r * 0.4f, cy - r }, (Vector2){ cx - r * 0.4f, cy }, IT, c);
-    DrawLineEx((Vector2){ cx - r * 0.4f, cy }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx + r * 0.4f, cy - r }, (Vector2){ cx - r * 0.4f, cy }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.4f, cy }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
 }
 static void ic_chev_right(float cx, float cy, float r, Color c) {
-    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy }, IT, c);
-    DrawLineEx((Vector2){ cx + r * 0.4f, cy }, (Vector2){ cx - r * 0.4f, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy }, IT, c);
+    gx_line_round((Vector2){ cx + r * 0.4f, cy }, (Vector2){ cx - r * 0.4f, cy + r }, IT, c);
 }
 static void ic_magnifier(float cx, float cy, float r, Color c) {
-    DrawRing((Vector2){ cx - r * 0.2f, cy - r * 0.2f }, r * 0.55f, r * 0.55f + IT, 0, 360, 32, c);
-    DrawLineEx((Vector2){ cx + r * 0.25f, cy + r * 0.25f }, (Vector2){ cx + r * 0.8f, cy + r * 0.8f }, IT + 0.4f, c);
+    gx_arc(cx - r * 0.2f, cy - r * 0.2f, r * 0.55f, r * 0.55f + IT, 0, 360, c);
+    gx_line_round((Vector2){ cx + r * 0.25f, cy + r * 0.25f }, (Vector2){ cx + r * 0.8f, cy + r * 0.8f }, IT + 0.4f, c);
 }
 static void ic_zoom_in(float cx, float cy, float r, Color c) {
     ic_magnifier(cx, cy, r, c);
-    DrawLineEx((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
-    DrawLineEx((Vector2){ cx - r * 0.2f, cy - r * 0.45f }, (Vector2){ cx - r * 0.2f, cy + r * 0.05f }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.2f, cy - r * 0.45f }, (Vector2){ cx - r * 0.2f, cy + r * 0.05f }, IT, c);
 }
 static void ic_zoom_out(float cx, float cy, float r, Color c) {
     ic_magnifier(cx, cy, r, c);
-    DrawLineEx((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.45f, cy - r * 0.2f }, (Vector2){ cx + r * 0.05f, cy - r * 0.2f }, IT, c);
 }
 static void ic_fit_width(float cx, float cy, float r, Color c) {
-    DrawRectangleLinesEx((Rectangle){ cx - r, cy - r * 0.7f, 2 * r, r * 1.4f }, IT, alpha(c, 150));
-    DrawLineEx((Vector2){ cx - r * 0.55f, cy }, (Vector2){ cx + r * 0.55f, cy }, IT, c);
-    DrawTriangle((Vector2){ cx - r * 0.85f, cy }, (Vector2){ cx - r * 0.5f, cy - r * 0.3f }, (Vector2){ cx - r * 0.5f, cy + r * 0.3f }, c);
-    DrawTriangle((Vector2){ cx + r * 0.85f, cy }, (Vector2){ cx + r * 0.5f, cy + r * 0.3f }, (Vector2){ cx + r * 0.5f, cy - r * 0.3f }, c);
+    gx_rrect_line((Rectangle){ cx - r, cy - r * 0.7f, 2 * r, r * 1.4f }, 0, IT, alpha(c, 150));
+    gx_line_round((Vector2){ cx - r * 0.55f, cy }, (Vector2){ cx + r * 0.55f, cy }, IT, c);
+    gx_tri((Vector2){ cx - r * 0.85f, cy }, (Vector2){ cx - r * 0.5f, cy - r * 0.3f }, (Vector2){ cx - r * 0.5f, cy + r * 0.3f }, r * 0.08f, c);
+    gx_tri((Vector2){ cx + r * 0.85f, cy }, (Vector2){ cx + r * 0.5f, cy + r * 0.3f }, (Vector2){ cx + r * 0.5f, cy - r * 0.3f }, r * 0.08f, c);
 }
 static void ic_fit_page(float cx, float cy, float r, Color c) {
-    DrawRectangleLinesEx((Rectangle){ cx - r * 0.72f, cy - r, r * 1.44f, 2 * r }, IT, alpha(c, 150));
+    gx_rrect_line((Rectangle){ cx - r * 0.72f, cy - r, r * 1.44f, 2 * r }, 0, IT, alpha(c, 150));
     float k = r * 0.4f;
-    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r * 0.62f }, (Vector2){ cx - r * 0.4f + k, cy - r * 0.62f }, IT, c);
-    DrawLineEx((Vector2){ cx + r * 0.4f, cy + r * 0.62f }, (Vector2){ cx + r * 0.4f - k, cy + r * 0.62f }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.4f, cy - r * 0.62f }, (Vector2){ cx - r * 0.4f + k, cy - r * 0.62f }, IT, c);
+    gx_line_round((Vector2){ cx + r * 0.4f, cy + r * 0.62f }, (Vector2){ cx + r * 0.4f - k, cy + r * 0.62f }, IT, c);
 }
 static void ic_rotate(float cx, float cy, float r, Color c) {
-    DrawRing((Vector2){ cx, cy }, r * 0.7f, r * 0.7f + IT, -40, 210, 32, c);
+    gx_arc(cx, cy, r * 0.7f, r * 0.7f + IT, -40, 210, c);
     float a = -40 * DEG2RAD;
     Vector2 tip = { cx + cosf(a) * r * 0.7f, cy + sinf(a) * r * 0.7f };
-    DrawTriangle((Vector2){ tip.x + r * 0.28f, tip.y }, (Vector2){ tip.x - r * 0.18f, tip.y - r * 0.28f }, (Vector2){ tip.x - r * 0.05f, tip.y + r * 0.3f }, c);
+    gx_tri((Vector2){ tip.x + r * 0.28f, tip.y }, (Vector2){ tip.x - r * 0.18f, tip.y - r * 0.28f }, (Vector2){ tip.x - r * 0.05f, tip.y + r * 0.3f }, r * 0.08f, c);
 }
 static void ic_list(float cx, float cy, float r, Color c) {
     for (int i = 0; i < 3; i++) {
         float yy = cy - r * 0.7f + i * r * 0.7f;
-        DrawCircleV((Vector2){ cx - r * 0.86f, yy }, r * 0.13f, c);
-        DrawLineEx((Vector2){ cx - r * 0.5f, yy }, (Vector2){ cx + r, yy }, IT, c);
+        gx_circle(cx - r * 0.86f, yy, r * 0.13f, c);
+        gx_line_round((Vector2){ cx - r * 0.5f, yy }, (Vector2){ cx + r, yy }, IT, c);
     }
 }
 static void ic_grid(float cx, float cy, float r, Color c) {
     float s = r * 0.7f;
     for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++)
-        DrawRectangleLinesEx((Rectangle){ cx - r + a * (s + r * 0.3f), cy - r + b * (s + r * 0.3f), s, s }, IT, c);
+        gx_rrect_line((Rectangle){ cx - r + a * (s + r * 0.3f), cy - r + b * (s + r * 0.3f), s, s }, 0, IT, c);
 }
 static void ic_gear(float cx, float cy, float r, Color c) {
     for (int k = 0; k < 8; k++) {
         float a = k * (PI / 4.0f);
-        DrawLineEx((Vector2){ cx + cosf(a) * r * 0.5f, cy + sinf(a) * r * 0.5f },
-                   (Vector2){ cx + cosf(a) * r * 1.02f, cy + sinf(a) * r * 1.02f }, r * 0.4f, c);
+        gx_line((Vector2){ cx + cosf(a) * r * 0.5f, cy + sinf(a) * r * 0.5f }, (Vector2){ cx + cosf(a) * r * 1.02f, cy + sinf(a) * r * 1.02f }, r * 0.4f, c);
     }
-    DrawRing((Vector2){ cx, cy }, r * 0.32f, r * 0.72f, 0, 360, 36, c);
+    gx_arc(cx, cy, r * 0.32f, r * 0.72f, 0, 360, c);
 }
 static void ic_full(float cx, float cy, float r, Color c) {
     float k = r * 0.6f;
-    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r + k, cy - r }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy - r + k }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r - k, cy - r }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy - r }, (Vector2){ cx + r, cy - r + k }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r + k, cy + r }, IT, c);
-    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx - r, cy + r - k }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r - k, cy + r }, IT, c);
-    DrawLineEx((Vector2){ cx + r, cy + r }, (Vector2){ cx + r, cy + r - k }, IT, c);
+    gx_line_round((Vector2){ cx - r, cy - r }, (Vector2){ cx - r + k, cy - r }, IT, c);
+    gx_line_round((Vector2){ cx - r, cy - r }, (Vector2){ cx - r, cy - r + k }, IT, c);
+    gx_line_round((Vector2){ cx + r, cy - r }, (Vector2){ cx + r - k, cy - r }, IT, c);
+    gx_line_round((Vector2){ cx + r, cy - r }, (Vector2){ cx + r, cy - r + k }, IT, c);
+    gx_line_round((Vector2){ cx - r, cy + r }, (Vector2){ cx - r + k, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx - r, cy + r }, (Vector2){ cx - r, cy + r - k }, IT, c);
+    gx_line_round((Vector2){ cx + r, cy + r }, (Vector2){ cx + r - k, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx + r, cy + r }, (Vector2){ cx + r, cy + r - k }, IT, c);
 }
 static void ic_ibeam(float cx, float cy, float r, Color c) {   // select tool (text caret)
-    DrawLineEx((Vector2){ cx, cy - r }, (Vector2){ cx, cy + r }, IT, c);
-    DrawLineEx((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy - r }, IT, c);
-    DrawLineEx((Vector2){ cx - r * 0.4f, cy + r }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx, cy - r }, (Vector2){ cx, cy + r }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.4f, cy - r }, (Vector2){ cx + r * 0.4f, cy - r }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.4f, cy + r }, (Vector2){ cx + r * 0.4f, cy + r }, IT, c);
 }
 static void ic_hand(float cx, float cy, float r, Color c) {    // hand / pan tool
-    DrawRectangleRounded((Rectangle){ cx - r * 0.6f, cy - r * 0.1f, r * 1.2f, r * 1.0f }, 0.5f, 8, c);
-    for (int i = 0; i < 4; i++) DrawRectangleRounded((Rectangle){ cx - r * 0.6f + i * r * 0.38f, cy - r * 0.7f, r * 0.26f, r * 0.7f }, 0.7f, 4, c);
-    DrawRectangleRounded((Rectangle){ cx - r * 0.95f, cy - r * 0.1f, r * 0.3f, r * 0.7f }, 0.7f, 4, c); // thumb
+    rr((Rectangle){ cx - r * 0.6f, cy - r * 0.1f, r * 1.2f, r * 1.0f }, 0.5f, c);
+    for (int i = 0; i < 4; i++) rr((Rectangle){ cx - r * 0.6f + i * r * 0.38f, cy - r * 0.7f, r * 0.26f, r * 0.7f }, 0.7f, c);
+    rr((Rectangle){ cx - r * 0.95f, cy - r * 0.1f, r * 0.3f, r * 0.7f }, 0.7f, c); // thumb
 }
 static void ic_marker(float cx, float cy, float r, Color c) {  // highlighter
-    DrawRectangleRounded((Rectangle){ cx - r * 0.2f, cy - r, r * 0.8f, r * 1.3f }, 0.3f, 6, c);
-    DrawTriangle((Vector2){ cx - r * 0.2f, cy + r * 0.3f }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r * 0.55f }, c);
-    DrawLineEx((Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r }, IT + 1.0f, alpha(c, 150));
+    rr((Rectangle){ cx - r * 0.2f, cy - r, r * 0.8f, r * 1.3f }, 0.3f, c);
+    gx_tri((Vector2){ cx - r * 0.2f, cy + r * 0.3f }, (Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r * 0.55f }, r * 0.08f, c);
+    gx_line_round((Vector2){ cx - r, cy + r }, (Vector2){ cx + r * 0.1f, cy + r }, IT + 1.0f, alpha(c, 150));
 }
 static void ic_pen(float cx, float cy, float r, Color c) {     // ink / pen
-    DrawLineEx((Vector2){ cx - r * 0.8f, cy + r * 0.8f }, (Vector2){ cx + r * 0.6f, cy - r * 0.6f }, IT + 1.2f, c);
-    DrawTriangle((Vector2){ cx - r, cy + r }, (Vector2){ cx - r * 0.8f, cy + r * 0.3f }, (Vector2){ cx - r * 0.3f, cy + r }, c);
+    gx_line_round((Vector2){ cx - r * 0.8f, cy + r * 0.8f }, (Vector2){ cx + r * 0.6f, cy - r * 0.6f }, IT + 1.2f, c);
+    gx_tri((Vector2){ cx - r, cy + r }, (Vector2){ cx - r * 0.8f, cy + r * 0.3f }, (Vector2){ cx - r * 0.3f, cy + r }, r * 0.08f, c);
 }
 static void ic_note(float cx, float cy, float r, Color c) {    // sticky note
-    DrawRectangleRoundedLines((Rectangle){ cx - r, cy - r * 0.8f, r * 2, r * 1.6f }, 0.18f, 6, c);
-    DrawLineEx((Vector2){ cx - r * 0.5f, cy - r * 0.2f }, (Vector2){ cx + r * 0.5f, cy - r * 0.2f }, IT, c);
-    DrawLineEx((Vector2){ cx - r * 0.5f, cy + r * 0.25f }, (Vector2){ cx + r * 0.2f, cy + r * 0.25f }, IT, c);
+    rr_line((Rectangle){ cx - r, cy - r * 0.8f, r * 2, r * 1.6f }, 0.18f, c);
+    gx_line_round((Vector2){ cx - r * 0.5f, cy - r * 0.2f }, (Vector2){ cx + r * 0.5f, cy - r * 0.2f }, IT, c);
+    gx_line_round((Vector2){ cx - r * 0.5f, cy + r * 0.25f }, (Vector2){ cx + r * 0.2f, cy + r * 0.25f }, IT, c);
 }
 static void ic_print(float cx, float cy, float r, Color c) {   // printer
-    DrawRectangleRoundedLines((Rectangle){ cx - r, cy - r * 0.35f, r * 2, r * 1.05f }, 0.25f, 6, c);
-    DrawRectangleLinesEx((Rectangle){ cx - r * 0.6f, cy - r, r * 1.2f, r * 0.7f }, IT, c);
-    DrawRectangleLinesEx((Rectangle){ cx - r * 0.6f, cy + r * 0.45f, r * 1.2f, r * 0.6f }, IT, c);
-    DrawCircleV((Vector2){ cx + r * 0.6f, cy + r * 0.02f }, 1.6f, c);
+    rr_line((Rectangle){ cx - r, cy - r * 0.35f, r * 2, r * 1.05f }, 0.25f, c);
+    gx_rrect_line((Rectangle){ cx - r * 0.6f, cy - r, r * 1.2f, r * 0.7f }, 0, IT, c);
+    gx_rrect_line((Rectangle){ cx - r * 0.6f, cy + r * 0.45f, r * 1.2f, r * 0.6f }, 0, IT, c);
+    gx_circle(cx + r * 0.6f, cy + r * 0.02f, 1.6f, c);
 }
 
 // ---------- open documents (tabs) ----------
@@ -794,32 +834,36 @@ int main(int argc, char **argv) {
         if (!strcmp(args[i], "--info"))  { os_console_attach(); return (i + 1 < argn) ? run_info(args[i + 1])  : (fprintf(stderr, "--info needs a FILE\n"), 1); }
     }
 
-    if (!singleinst_acquire()) {
+    g_shot = getenv("PIDI_SHOT") != NULL;   // dev hook: offscreen capture, beside a running pidi
+    if (!g_shot && !singleinst_acquire()) {
         bool sent = false;
         for (int i = 1; i < argn; i++) if (args[i][0] != '-' && singleinst_send_file(args[i])) sent = true;
         if (!sent) singleinst_send_focus();
         return 0;
     }
-    singleinst_listen_start();
+    if (!g_shot) singleinst_listen_start();
 
     config_load(&CFG);
     g_aot = CFG.always_on_top;
     menubar_init(PIDI_VERSION);
-    menubar_set_enabled(CFG.hisashi_menubar);
+    menubar_set_enabled(CFG.hisashi_menubar && !g_shot);
 
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_UNDECORATED | FLAG_VSYNC_HINT | (g_shot ? FLAG_WINDOW_HIDDEN : 0));
     SetTraceLogLevel(LOG_WARNING);
     int initW = (CFG.has_win && CFG.win_w > 300) ? CFG.win_w : 1100;
     int initH = (CFG.has_win && CFG.win_h > 200) ? CFG.win_h : 800;
+    if (g_shot) { initW = 1100; initH = 800; const char *sz = getenv("PIDI_SHOT_SIZE"); if (sz) sscanf(sz, "%dx%d", &initW, &initH); }
     InitWindow(initW, initH, "pidi");
-    SetWindowMinSize(640, 480);
+    float S = ui_scale();
+    if (!(CFG.has_win && CFG.win_w > 300) && !g_shot && S != 1.0f) SetWindowSize((int)(1100 * S), (int)(800 * S));   // first run: default size in logical units
+    SetWindowMinSize((int)(640 * S), (int)(480 * S));
     SetTargetFPS(60);
     SetExitKey(0);
 
     void *hwnd = GetWindowHandle();
     os_round_window(hwnd, true);
-    if (CFG.has_win) SetWindowPosition(CFG.win_x, CFG.win_y);
-    if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST);
+    if (CFG.has_win && !g_shot) SetWindowPosition(CFG.win_x, CFG.win_y);
+    if (g_aot && !g_shot) SetWindowState(FLAG_WINDOW_TOPMOST);
 
     // Match the executable icon at title-bar, taskbar and Alt-Tab sizes.
     {
@@ -835,20 +879,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < count; i++) UnloadImage(icons[i]);
     }
 
-    // fonts (loaded large, drawn small + bilinear → crisp without an SS target)
-    static int cps[680]; int cpc = 0;
-    for (int c = 0x20; c <= 0x24F; c++) cps[cpc++] = c;
-    static const int extra[] = { 0x2026, 0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D };
-    for (unsigned i = 0; i < sizeof extra / sizeof extra[0]; i++) cps[cpc++] = extra[i];
-    fBig   = LoadFontEx("C:/Windows/Fonts/seguisb.ttf", 64, cps, cpc);
-    fUI    = LoadFontEx("C:/Windows/Fonts/segoeui.ttf", 40, cps, cpc);
-    fSmall = LoadFontEx("C:/Windows/Fonts/segoeui.ttf", 30, cps, cpc);
-    if (fBig.texture.id == 0)   fBig = GetFontDefault();
-    if (fUI.texture.id == 0)    fUI = GetFontDefault();
-    if (fSmall.texture.id == 0) fSmall = GetFontDefault();
-    SetTextureFilter(fBig.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fUI.texture, TEXTURE_FILTER_BILINEAR);
-    SetTextureFilter(fSmall.texture, TEXTURE_FILTER_BILINEAR);
+    // Shapes and text are drawn at native resolution by gx (SDF shapes, a glyph
+    // cache per pixel size) — nothing is stretched from an atlas.
+    gx_init();
+    { static const char *SB[] = { "C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf" };
+      static const char *RG[] = { "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf" };
+      gx_font_face(GX_SEMIBOLD, SB, 3); gx_font_face(GX_REGULAR, RG, 2); }
+    gx_set_scale(S);
+    RenderTexture2D shot_rt = { 0 };
 
     pdf_global_init();
     g_ndocs = 1; g_active = 0;
@@ -877,14 +915,16 @@ int main(int argc, char **argv) {
 
     while (!g_quit) {
         double now = GetTime();
-        int W = GetScreenWidth(), H = GetScreenHeight();
-        Vector2 mp = GetMousePosition();
+        { float s2 = ui_scale(); if (s2 != S) { S = s2; SetWindowMinSize((int)(640 * S), (int)(480 * S)); } }
+        gx_set_scale(S);
+        float W = GetScreenWidth() / S, H = GetScreenHeight() / S;      // logical size; everything below lays out in these units
+        Vector2 mp = GetMousePosition(); mp.x /= S; mp.y /= S;
         float wheel = GetMouseWheelMove();
 
         // ---- forwarded files from a 2nd launch ----
         { char fwd[2048];
-          while (singleinst_poll_file(fwd, sizeof fwd)) request_open(fwd);
-          if (singleinst_poll_focus()) os_focus_window(hwnd); }
+          while (!g_shot && singleinst_poll_file(fwd, sizeof fwd)) request_open(fwd);
+          if (!g_shot && singleinst_poll_focus()) os_focus_window(hwnd); }
 
         // ---- Hisashi menubar: publish the current state, run any clicks ----
         { MenubarState ms = { 0 };
@@ -912,50 +952,63 @@ int main(int argc, char **argv) {
         float TBH = 44, TABH = (g_ndocs > 1 && !g_fullscreen) ? 32.0f : 0.0f, BBH = 60;
         float topH = TBH + TABH;
         bool panel_open = g_panel != PANEL_NONE;
-        float panelW = panel_open ? (float)(W < 760 ? W - 80 : 330) : 0;
+        float panelW = panel_open ? (W < 760 ? W - 80 : 330) : 0;
         float canvasX = 0, canvasY = topH;
         float canvasW = W - panelW, canvasH = H - topH - BBH;
-        Rectangle panelR = { (float)W - panelW, topH, panelW, (float)H - topH - BBH };
+        Rectangle panelR = { W - panelW, topH, panelW, H - topH - BBH };
 
         // top bar buttons
         Rectangle openR  = { 14, 9, 26, 26 };
-        Rectangle closeR = { (float)W - 38, 10, 26, 26 };
-        Rectangle maxR   = { (float)W - 72, 10, 26, 26 };
-        Rectangle minR   = { (float)W - 106, 10, 26, 26 };
-        Rectangle aotR   = { (float)W - 140, 10, 26, 26 };
+        Rectangle closeR = { W - 38, 10, 26, 26 };
+        Rectangle maxR   = { W - 72, 10, 26, 26 };
+        Rectangle minR   = { W - 106, 10, 26, 26 };
+        Rectangle aotR   = { W - 140, 10, 26, 26 };
 
         // bottom bar
         float by = (float)H - BBH / 2;
+        // Left side flows; when the window is too narrow for everything, the least
+        // essential groups drop out (they stay on the keyboard and in the menus)
+        // instead of sliding under the right-hand cluster.
+        float BS = 32, GAPB = (W < 760) ? 36 : 40, bx = W - 18 - BS;
+        Rectangle fullR = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle prtR  = { 0, 0, 0, 0 }; if (g_have_doc) { prtR = (Rectangle){ bx, by - 16, BS, BS }; bx -= GAPB; }   // no gap where Print would be
+        Rectangle setR  = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle srchR = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle thmR  = { bx, by - 16, BS, BS }; bx -= GAPB;
+        Rectangle outR  = { bx, by - 16, BS, BS };
+        const float Z = 0;   // a zero rect: hidden, and never under the pointer
         Rectangle prevR = { 18, by - 16, 32, 32 };
         Rectangle pageR = { 56, by - 14, 96, 28 };     // page indicator (click → goto)
         Rectangle nextR = { 156, by - 16, 32, 32 };
         Rectangle zoutR = { 210, by - 16, 32, 32 };
         Rectangle zpctR = { 246, by - 14, 64, 28 };
         Rectangle zinR  = { 312, by - 16, 32, 32 };
-        Rectangle fwR   = { 356, by - 16, 32, 32 };
-        Rectangle fpR   = { 392, by - 16, 32, 32 };
-        Rectangle rotR  = { 432, by - 16, 32, 32 };
-        // right cluster
-        float BS = 32, GAPB = 40, bx = (float)W - 18 - BS;
-        Rectangle fullR = { bx, by - 16, BS, BS }; bx -= GAPB;
-        Rectangle prtR  = { bx, by - 16, BS, BS }; bx -= GAPB;
-        Rectangle setR  = { bx, by - 16, BS, BS }; bx -= GAPB;
-        Rectangle srchR = { bx, by - 16, BS, BS }; bx -= GAPB;
-        Rectangle thmR  = { bx, by - 16, BS, BS }; bx -= GAPB;
-        Rectangle outR  = { bx, by - 16, BS, BS };
-        float tbx = 476;
-        Rectangle selR  = { tbx, by - 16, 30, 32 }; tbx += 34;
-        Rectangle handR = { tbx, by - 16, 30, 32 }; tbx += 34;
-        Rectangle hlR   = { tbx, by - 16, 30, 32 }; tbx += 34;
-        Rectangle inkR  = { tbx, by - 16, 30, 32 }; tbx += 34;
-        Rectangle noteRb = { tbx, by - 16, 30, 32 }; tbx += 40;
-        Rectangle modeR = { tbx, by - 16, 64, 32 };     // layout-mode toggle
+        Rectangle fwR = { Z, Z, Z, Z }, fpR = fwR, rotR = fwR, selR = fwR, handR = fwR, hlR = fwR, inkR = fwR, noteRb = fwR, modeR = fwR;
+        {
+            float room = outR.x - 16 - 344;                 // what is left after nav + zoom
+            const float wTools = 12 + 166, wFit = 12 + 68, wRot = 8 + 32, wMode = 12 + 64;
+            bool sTools = false, sFit = false, sRot = false, sMode = false;
+            if (room >= wTools) { sTools = true; room -= wTools; }
+            if (room >= wFit)   { sFit = true;   room -= wFit; }
+            if (room >= wRot)   { sRot = true;   room -= wRot; }
+            if (room >= wMode)  { sMode = true;  room -= wMode; }
+            float x = 344;
+            if (sFit) { x += 12; fwR = (Rectangle){ x, by - 16, 32, 32 }; fpR = (Rectangle){ x + 36, by - 16, 32, 32 }; x += 68; }
+            if (sRot) { x += 8; rotR = (Rectangle){ x, by - 16, 32, 32 }; x += 32; }
+            if (sTools) {
+                x += 12;
+                selR  = (Rectangle){ x, by - 16, 30, 32 }; handR  = (Rectangle){ x + 34, by - 16, 30, 32 };
+                hlR   = (Rectangle){ x + 68, by - 16, 30, 32 }; inkR = (Rectangle){ x + 102, by - 16, 30, 32 };
+                noteRb = (Rectangle){ x + 136, by - 16, 30, 32 }; x += 166;
+            }
+            if (sMode) { x += 12; modeR = (Rectangle){ x, by - 16, 64, 32 }; }
+        }
         Rectangle toolBtns[5] = { selR, handR, hlR, inkR, noteRb };
 
         // tab strip geometry (only laid out when the strip is showing)
         Rectangle tabR[MAX_TABS] = { { 0, 0, 0, 0 } }, tabXR[MAX_TABS] = { { 0, 0, 0, 0 } };
         if (TABH > 0) {
-            float tabW = ((float)W - 16) / g_ndocs;
+            float tabW = (W - 16) / g_ndocs;
             if (tabW > 210) tabW = 210;
             for (int i = 0; i < g_ndocs; i++) {
                 tabR[i]  = (Rectangle){ 8 + i * tabW, TBH + 2, tabW - 3, TABH - 6 };
@@ -981,21 +1034,22 @@ int main(int argc, char **argv) {
                 SetMouseCursor(cur);
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     g_resizing = true; g_resize_edge = edge;
-                    Vector2 wp = GetWindowPosition(); g_fixed_right = wp.x + W; g_fixed_bottom = wp.y + H;
+                    Vector2 wp = GetWindowPosition(); g_fixed_right = wp.x + GetScreenWidth(); g_fixed_bottom = wp.y + GetScreenHeight();
                 }
             } else if (!over_canvas) SetMouseCursor(MOUSE_CURSOR_DEFAULT);
         }
         if (g_resizing) {
             if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
                 Vector2 wp = GetWindowPosition();
-                float gx = wp.x + mp.x, gy = wp.y + mp.y;
-                int nx = (int)wp.x, ny = (int)wp.y, nw = W, nh = H;
-                if (g_resize_edge & 2) nw = (int)mp.x;
-                if (g_resize_edge & 8) nh = (int)mp.y;
-                if (g_resize_edge & 1) { nx = (int)gx; nw = (int)(g_fixed_right - gx); }
-                if (g_resize_edge & 4) { ny = (int)gy; nh = (int)(g_fixed_bottom - gy); }
-                if (nw < 640) { if (g_resize_edge & 1) nx -= (640 - nw); nw = 640; }
-                if (nh < 480) { if (g_resize_edge & 4) ny -= (480 - nh); nh = 480; }
+                float sgx = wp.x + mp.x * S, sgy = wp.y + mp.y * S;      // pointer in screen pixels
+                int nx = (int)wp.x, ny = (int)wp.y, nw = GetScreenWidth(), nh = GetScreenHeight();
+                int minW = (int)(640 * S), minH = (int)(480 * S);
+                if (g_resize_edge & 2) nw = (int)(mp.x * S);
+                if (g_resize_edge & 8) nh = (int)(mp.y * S);
+                if (g_resize_edge & 1) { nx = (int)sgx; nw = (int)(g_fixed_right - sgx); }
+                if (g_resize_edge & 4) { ny = (int)sgy; nh = (int)(g_fixed_bottom - sgy); }
+                if (nw < minW) { if (g_resize_edge & 1) nx -= (minW - nw); nw = minW; }
+                if (nh < minH) { if (g_resize_edge & 4) ny -= (minH - nh); nh = minH; }
                 SetWindowSize(nw, nh);
                 if (g_resize_edge & 5) SetWindowPosition(nx, ny);
             } else { g_resizing = false; SetMouseCursor(MOUSE_CURSOR_DEFAULT); }
@@ -1005,7 +1059,7 @@ int main(int argc, char **argv) {
         if (!g_resizing && !g_maximized && !g_fullscreen && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)
             && mp.y < TBH && mp.x > openR.x + 70 && mp.x < aotR.x - 8) { g_moving = true; g_move_grab = mp; }
         if (g_moving) {
-            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { Vector2 wp = GetWindowPosition(); SetWindowPosition((int)(wp.x + mp.x - g_move_grab.x), (int)(wp.y + mp.y - g_move_grab.y)); }
+            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { Vector2 wp = GetWindowPosition(); SetWindowPosition((int)(wp.x + (mp.x - g_move_grab.x) * S), (int)(wp.y + (mp.y - g_move_grab.y) * S)); }
             else g_moving = false;
         }
 
@@ -1264,13 +1318,15 @@ int main(int argc, char **argv) {
         view_layout(&V, canvasW, canvasH);
         int curPage = g_have_doc ? view_current_page(&V) : 0;
         raster_begin_frame();
+        int rq_lo = 0, rq_hi = -1;   // pages the canvas asked for this frame
         if (g_have_doc) {
             int f, l; view_visible(&V, &f, &l);
             int lo = f - 1, hi = l + 1;
             if (lo < 0) lo = 0; if (hi >= pdf_page_count(P)) hi = pdf_page_count(P) - 1;
+            rq_lo = lo; rq_hi = hi;
             for (int i = lo; i <= hi; i++) {
                 float sx, sy, sw, sh; if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
-                int rw = (int)(sw * OVERSAMPLE), rh = (int)(sh * OVERSAMPLE);
+                int rw = (int)(sw * S * OVERSAMPLE), rh = (int)(sh * S * OVERSAMPLE);
                 int mx = rw > rh ? rw : rh; if (mx > RENDER_CAP) { float k = RENDER_CAP / (float)mx; rw = (int)(rw * k); rh = (int)(rh * k); }
                 if (rw < 1) rw = 1; if (rh < 1) rh = 1;
                 raster_request(P, i, rw, rh, V.rotate, abs(i - curPage));
@@ -1291,32 +1347,42 @@ int main(int argc, char **argv) {
         }
 
         // ====== DRAW ======
-        BeginDrawing();
+        if (g_shot) {
+            if (shot_rt.texture.width != GetScreenWidth() || shot_rt.texture.height != GetScreenHeight()) {
+                if (shot_rt.id) UnloadRenderTexture(shot_rt);
+                shot_rt = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
+            }
+            BeginTextureMode(shot_rt);
+        } else BeginDrawing();
         ClearBackground(BG1);
+        rlPushMatrix();
+        rlScalef(S, S, 1.0f);
 
         // ---- page canvas ----
-        BeginScissorMode(0, (int)canvasY, (int)canvasW, (int)canvasH);
+        gx_scissor((Rectangle){ 0, canvasY, canvasW, canvasH });
         if (!g_have_doc) {
-            DrawRectangleGradientV(0, (int)canvasY, (int)canvasW, (int)canvasH, BG0, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 50, canvasY + canvasH / 2 - 86, 100, 116 }, 0.18f, 16, ACCENT);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 60, 56, 12 }, 0.5f, 6, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 36, 56, 10 }, 0.5f, 6, BG1);
-            DrawRectangleRounded((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 14, 34, 10 }, 0.5f, 6, BG1);
+            gx_grad_v((Rectangle){ 0, canvasY, canvasW, canvasH }, BG0, BG1);
+            rr((Rectangle){ canvasW / 2 - 50, canvasY + canvasH / 2 - 86, 100, 116 }, 0.18f, ACCENT);
+            rr((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 60, 56, 12 }, 0.5f, BG1);
+            rr((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 36, 56, 10 }, 0.5f, BG1);
+            rr((Rectangle){ canvasW / 2 - 28, canvasY + canvasH / 2 - 14, 34, 10 }, 0.5f, BG1);
             const char *t1 = "Drop a PDF to begin";
-            Vector2 m1 = MeasureTextEx(fBig, t1, 40, 0.3f);
-            DrawTextEx(fBig, t1, (Vector2){ (canvasW - m1.x) / 2, canvasY + canvasH / 2 + 50 }, 40, 0.3f, TXT);
+            Vector2 m1 = gx_measure(fBig, t1, 40, 0.3f);
+            gx_text(fBig, t1, (Vector2){ (canvasW - m1.x) / 2, canvasY + canvasH / 2 + 50 }, 40, 0.3f, TXT);
             const char *t2 = "or press Ctrl+O / the + button to open";
-            Vector2 m2 = MeasureTextEx(fSmall, t2, 19, 0.3f);
-            DrawTextEx(fSmall, t2, (Vector2){ (canvasW - m2.x) / 2, canvasY + canvasH / 2 + 102 }, 19, 0.3f, MUT);
+            Vector2 m2 = gx_measure(fSmall, t2, 19, 0.3f);
+            gx_text(fSmall, t2, (Vector2){ (canvasW - m2.x) / 2, canvasY + canvasH / 2 + 102 }, 19, 0.3f, MUT);
         } else {
             int f, l; view_visible(&V, &f, &l);
             for (int i = f; i <= l; i++) {
                 float sx, sy, sw, sh; if (!view_page_rect(&V, i, &sx, &sy, &sw, &sh)) continue;
                 Rectangle r = { canvasX + sx, canvasY + sy, sw, sh };
-                if (CFG.page_shadow) DrawRectangleRounded((Rectangle){ r.x + 3, r.y + 5, r.width, r.height }, 0.012f, 6, alpha(BLACK, 90));
+                { float x1 = roundf((r.x + r.width) * S) / S, y1 = roundf((r.y + r.height) * S) / S;   // whole device pixels: no smeared page edge
+                  r.x = roundf(r.x * S) / S; r.y = roundf(r.y * S) / S; r.width = x1 - r.x; r.height = y1 - r.y; }
+                if (CFG.page_shadow) gx_shadow(r, 2, 22, 0, 6, alpha(BLACK, 120));
                 Texture2D *t = raster_get(P, i);
                 if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, r, (Vector2){ 0, 0 }, 0, WHITE);
-                else { DrawRectangleRec(r, PAGEBG); char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1); Vector2 mw = MeasureTextEx(fSmall, pn, 20, 0); DrawTextEx(fSmall, pn, (Vector2){ r.x + r.width / 2 - mw.x / 2, r.y + r.height / 2 }, 20, 0, alpha(MUT, 120)); }
+                else { gx_rect(r, PAGEBG); char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1); Vector2 mw = gx_measure(fSmall, pn, 20, 0); gx_text(fSmall, pn, (Vector2){ r.x + r.width / 2 - mw.x / 2, r.y + r.height / 2 }, 20, 0, alpha(MUT, 120)); }
                 // search match highlights (matches are page-sorted)
                 int scnt = pdf_search_count(P);
                 if (scnt > 0) {
@@ -1326,78 +1392,86 @@ int main(int argc, char **argv) {
                         if (mpg < i) continue; if (mpg > i) break;
                         int nr = pdf_search_match_rects(P, mI, (int)r.x, (int)r.y, (int)r.width, (int)r.height, V.rotate, hr, 64);
                         Color hc = (mI == g_search_cur) ? (Color){ 255, 150, 40, 165 } : (Color){ 255, 219, 70, 95 };
-                        for (int k = 0; k < nr; k++) DrawRectangleRec((Rectangle){ hr[k].x, hr[k].y, hr[k].w, hr[k].h }, hc);
+                        for (int k = 0; k < nr; k++) gx_rect((Rectangle){ hr[k].x, hr[k].y, hr[k].w, hr[k].h }, hc);
                     }
                 }
                 // text selection highlight
                 if (g_has_sel && g_sel_page == i) {
                     PdfDRect sr[256];
                     int nr = pdf_text_sel_rects(P, i, g_sel_a, g_sel_b, (int)r.x, (int)r.y, (int)r.width, (int)r.height, V.rotate, sr, 256);
-                    for (int k = 0; k < nr; k++) DrawRectangleRec((Rectangle){ sr[k].x, sr[k].y, sr[k].w, sr[k].h }, (Color){ 80, 150, 235, 95 });
+                    for (int k = 0; k < nr; k++) gx_rect((Rectangle){ sr[k].x, sr[k].y, sr[k].w, sr[k].h }, (Color){ 80, 150, 235, 95 });
                 }
             }
             // in-progress ink stroke
             if (g_inking && g_ink_n >= 2) {
                 Color ic = { (unsigned char)((g_ink_rgb >> 16) & 0xff), (unsigned char)((g_ink_rgb >> 8) & 0xff), (unsigned char)(g_ink_rgb & 0xff), 255 };
-                for (int k = 1; k < g_ink_n; k++) DrawLineEx((Vector2){ g_ink_pts[(k - 1) * 2], g_ink_pts[(k - 1) * 2 + 1] }, (Vector2){ g_ink_pts[k * 2], g_ink_pts[k * 2 + 1] }, 2.5f, ic);
+                for (int k = 1; k < g_ink_n; k++) gx_line_round((Vector2){ g_ink_pts[(k - 1) * 2], g_ink_pts[(k - 1) * 2 + 1] }, (Vector2){ g_ink_pts[k * 2], g_ink_pts[k * 2 + 1] }, 2.5f, ic);
             }
         }
-        EndScissorMode();
+        gx_scissor_end();
 
         // ---- top bar ----
-        DrawRectangleGradientV(0, 0, W, (int)TBH + 18, alpha(BG1, 235), alpha(BG1, 0));
-        DrawRectangle(0, 0, W, (int)TBH, alpha(BG1, 220));
-        DrawTextEx(fUI, "pidi", (Vector2){ openR.x + 38, 11 }, 24, 1.5f, ACCENT);
-        if (g_have_doc) { char tt[600]; bool dty = pdf_is_dirty(P); snprintf(tt, sizeof tt, "%s%s", pdf_title(P), dty ? "  • unsaved" : ""); draw_fit(fSmall, tt, (Vector2){ openR.x + 110, 15 }, 18, 0.2f, dty ? alpha(ACCENT, 220) : MUT, W * 0.5f); }
+        gx_grad_v((Rectangle){ 0, 0, W, (int)TBH + 18 }, alpha(BG1, 235), alpha(BG1, 0));
+        gx_rect((Rectangle){ 0, 0, W, TBH }, alpha(BG1, 220));
+        gx_text(fUI, "pidi", (Vector2){ openR.x + 38, 11 }, 24, 1.5f, ACCENT);
+        if (g_have_doc) { char tt[600]; bool dty = pdf_is_dirty(P); snprintf(tt, sizeof tt, "%s%s", pdf_title(P), dty ? "  • unsaved" : ""); draw_fit(fSmall, tt, (Vector2){ openR.x + 110, 15 }, 18, 0.2f, dty ? alpha(ACCENT, 220) : MUT, aotR.x - 20 - (openR.x + 110)); }
+        { Rectangle tb[5] = { openR, aotR, minR, maxR, closeR };
+          for (int i = 0; i < 5; i++) if (CheckCollisionPointRec(mp, tb[i]))
+              gx_rrect((Rectangle){ tb[i].x - 3, tb[i].y - 3, tb[i].width + 6, tb[i].height + 6 }, 7, i == 4 ? (Color){ 226, 72, 64, 235 } : alpha(WHITE, 20)); }
         // open +
         Color co = CheckCollisionPointRec(mp, openR) ? TXT : MUT;
-        DrawRing((Vector2){ openR.x + 13, openR.y + 13 }, 9, 11, 0, 360, 28, co);
-        DrawLineEx((Vector2){ openR.x + 13, openR.y + 8 }, (Vector2){ openR.x + 13, openR.y + 18 }, IT, co);
-        DrawLineEx((Vector2){ openR.x + 8, openR.y + 13 }, (Vector2){ openR.x + 18, openR.y + 13 }, IT, co);
+        gx_arc(openR.x + 13, openR.y + 13, 9, 11, 0, 360, co);
+        gx_line_round((Vector2){ openR.x + 13, openR.y + 8 }, (Vector2){ openR.x + 13, openR.y + 18 }, IT, co);
+        gx_line_round((Vector2){ openR.x + 8, openR.y + 13 }, (Vector2){ openR.x + 18, openR.y + 13 }, IT, co);
         // aot pin
         Color cp = g_aot ? ACCENT : (CheckCollisionPointRec(mp, aotR) ? TXT : MUT);
-        DrawLineEx((Vector2){ aotR.x + 5, aotR.y + 17 }, (Vector2){ aotR.x + 21, aotR.y + 17 }, IT, cp);
-        DrawLineEx((Vector2){ aotR.x + 13, aotR.y + 7 }, (Vector2){ aotR.x + 13, aotR.y + 17 }, IT, cp);
-        DrawCircleV((Vector2){ aotR.x + 13, aotR.y + 7 }, 3, cp);
+        gx_line_round((Vector2){ aotR.x + 5, aotR.y + 17 }, (Vector2){ aotR.x + 21, aotR.y + 17 }, IT, cp);
+        gx_line_round((Vector2){ aotR.x + 13, aotR.y + 7 }, (Vector2){ aotR.x + 13, aotR.y + 17 }, IT, cp);
+        gx_circle(aotR.x + 13, aotR.y + 7, 3, cp);
         // min / max / close
         Color cmn = CheckCollisionPointRec(mp, minR) ? TXT : MUT;
-        DrawLineEx((Vector2){ minR.x + 6, minR.y + 15 }, (Vector2){ minR.x + 20, minR.y + 15 }, IT, cmn);
+        gx_line_round((Vector2){ minR.x + 6, minR.y + 15 }, (Vector2){ minR.x + 20, minR.y + 15 }, IT, cmn);
         Color cmx = CheckCollisionPointRec(mp, maxR) ? TXT : MUT;
-        DrawRectangleLinesEx((Rectangle){ maxR.x + 6, maxR.y + 6, 14, 14 }, 1.5f, cmx);
-        Color ccl = CheckCollisionPointRec(mp, closeR) ? (Color){ 235, 110, 90, 255 } : MUT;
-        DrawLineEx((Vector2){ closeR.x + 7, closeR.y + 7 }, (Vector2){ closeR.x + 19, closeR.y + 19 }, 1.8f, ccl);
-        DrawLineEx((Vector2){ closeR.x + 19, closeR.y + 7 }, (Vector2){ closeR.x + 7, closeR.y + 19 }, 1.8f, ccl);
+        if (g_maximized) {   // restore: two offset squares
+            gx_rrect_line((Rectangle){ maxR.x + 9, maxR.y + 6, 11, 11 }, 1, 1.5f, alpha(cmx, 150));
+            gx_rrect_box((Rectangle){ maxR.x + 6, maxR.y + 9, 11, 11 }, 1, alpha(BG1, 255), 1.5f, cmx);
+        } else gx_rrect_line((Rectangle){ maxR.x + 6, maxR.y + 6, 14, 14 }, 1, 1.5f, cmx);
+        Color ccl = CheckCollisionPointRec(mp, closeR) ? WHITE : MUT;
+        gx_line_round((Vector2){ closeR.x + 7, closeR.y + 7 }, (Vector2){ closeR.x + 19, closeR.y + 19 }, 1.8f, ccl);
+        gx_line_round((Vector2){ closeR.x + 19, closeR.y + 7 }, (Vector2){ closeR.x + 7, closeR.y + 19 }, 1.8f, ccl);
 
         // ---- tab strip ----
         if (TABH > 0) {
-            DrawRectangle(0, (int)TBH, W, (int)TABH, alpha(BG1, 220));
-            DrawRectangle(0, (int)(TBH + TABH) - 1, W, 1, alpha(WHITE, 12));
+            gx_rect((Rectangle){ 0, TBH, W, TABH }, alpha(BG1, 220));
+            gx_rect((Rectangle){ 0, (int)(TBH + TABH) - 1, W, 1 }, alpha(WHITE, 12));
             for (int i = 0; i < g_ndocs; i++) {
                 Rectangle t = tabR[i];
                 bool act = (i == g_active), hov = CheckCollisionPointRec(mp, t);
                 bool dty = g_docs[i].open && pdf_is_dirty(g_docs[i].pdf);
-                if (act)      DrawRectangleRounded(t, 0.28f, 6, alpha(ACCENT, 34));
-                else if (hov) DrawRectangleRounded(t, 0.28f, 6, alpha(WHITE, 12));
-                if (act) DrawRectangleRounded((Rectangle){ t.x + 8, t.y + t.height - 3, t.width - 16, 2 }, 1, 4, ACCENT);
+                if (act)      rr(t, 0.28f, alpha(ACCENT, 34));
+                else if (hov) rr(t, 0.28f, alpha(WHITE, 12));
+                if (act) rr((Rectangle){ t.x + 8, t.y + t.height - 3, t.width - 16, 2 }, 1, ACCENT);
                 const char *nm = g_docs[i].open ? GetFileName(g_docs[i].path) : "Empty";
                 float room = t.width - 22 - (dty ? 12 : 0);
                 draw_fit(fSmall, nm, (Vector2){ t.x + 11, t.y + 5 }, 15, 0.1f, act ? TXT : MUT, room > 10 ? room : 10);
-                if (dty) DrawCircleV((Vector2){ t.x + t.width - 30, t.y + t.height / 2 }, 3, ACCENT);
+                if (dty) gx_circle(t.x + t.width - 30, t.y + t.height / 2, 3, ACCENT);
                 // close ×, shown on the active tab or under the pointer
                 if (act || hov) {
                     bool hx = CheckCollisionPointRec(mp, tabXR[i]);
                     Vector2 c0 = { tabXR[i].x + 8, tabXR[i].y + 8 };
-                    Color xc = hx ? (Color){ 235, 110, 90, 255 } : alpha(MUT, 190);
-                    if (hx) DrawCircleV(c0, 8, alpha(WHITE, 16));
-                    DrawLineEx((Vector2){ c0.x - 4, c0.y - 4 }, (Vector2){ c0.x + 4, c0.y + 4 }, 1.6f, xc);
-                    DrawLineEx((Vector2){ c0.x + 4, c0.y - 4 }, (Vector2){ c0.x - 4, c0.y + 4 }, 1.6f, xc);
+                    Color xc = hx ? WARN : alpha(MUT, 190);
+                    if (hx) gx_circle(c0.x, c0.y, 8, alpha(WHITE, 16));
+                    ic_cross(c0.x, c0.y, 4, 1.6f, xc);
                 }
             }
         }
 
         // ---- bottom bar ----
-        DrawRectangleGradientV(0, (int)(H - BBH - 16), W, 16, alpha(BG1, 0), alpha(BG1, 235));
-        DrawRectangle(0, (int)(H - BBH), W, (int)BBH, alpha(BG1, 235));
+        gx_grad_v((Rectangle){ 0, H - BBH - 16, W, 16 }, alpha(BG1, 0), alpha(BG1, 235));
+        gx_rect((Rectangle){ 0, H - BBH, W, BBH }, alpha(BG1, 235));
+        { Rectangle bb[17] = { prevR, nextR, zoutR, zinR, fwR, fpR, rotR, selR, handR, hlR, inkR, noteRb, outR, thmR, srchR, setR, fullR };   // hover plates
+          for (int i = 0; i < 17; i++) if (bb[i].width > 0 && (g_have_doc || i >= 12) && CheckCollisionPointRec(mp, bb[i])) gx_rrect(bb[i], 8, alpha(WHITE, 16));
+          if (prtR.width > 0 && CheckCollisionPointRec(mp, prtR)) gx_rrect(prtR, 8, alpha(WHITE, 16)); }
         if (g_have_doc) {
             int npages = pdf_page_count(P);
             ic_chev_left(prevR.x + 16, prevR.y + 16, 8, CheckCollisionPointRec(mp, prevR) ? TXT : MUT);
@@ -1406,29 +1480,26 @@ int main(int argc, char **argv) {
             if (g_goto_active) snprintf(pg, sizeof pg, "%s|", g_goto_buf);
             else snprintf(pg, sizeof pg, "%d / %d", curPage + 1, npages);
             bool ph = CheckCollisionPointRec(mp, pageR) || g_goto_active;
-            DrawRectangleRounded(pageR, 0.4f, 8, ph ? alpha(ACCENT, 40) : alpha(BG0, 180));
-            Vector2 mw = MeasureTextEx(fSmall, pg, 17, 0.3f);
-            DrawTextEx(fSmall, pg, (Vector2){ pageR.x + (pageR.width - mw.x) / 2, pageR.y + 5 }, 17, 0.3f, ph ? ACCENT : TXT);
+            rr(pageR, 0.4f, ph ? alpha(ACCENT, 40) : alpha(BG0, 180));
+            text_center(fSmall, pg, pageR, 17, 0.3f, ph ? ACCENT : TXT);
             // zoom
             ic_zoom_out(zoutR.x + 16, zoutR.y + 16, 9, CheckCollisionPointRec(mp, zoutR) ? TXT : MUT);
             char zb[16]; snprintf(zb, sizeof zb, "%d%%", (int)(V.zoom * 100 + 0.5f));
-            Vector2 zm = MeasureTextEx(fSmall, zb, 16, 0.3f);
-            DrawTextEx(fSmall, zb, (Vector2){ zpctR.x + (zpctR.width - zm.x) / 2, zpctR.y + 6 }, 16, 0.3f, MUT);
+            text_center(fSmall, zb, zpctR, 16, 0.3f, MUT);
             ic_zoom_in(zinR.x + 16, zinR.y + 16, 9, CheckCollisionPointRec(mp, zinR) ? TXT : MUT);
-            ic_fit_width(fwR.x + 16, fwR.y + 16, 9, V.fit == FIT_WIDTH ? ACCENT : (CheckCollisionPointRec(mp, fwR) ? TXT : MUT));
-            ic_fit_page(fpR.x + 16, fpR.y + 16, 9, V.fit == FIT_PAGE ? ACCENT : (CheckCollisionPointRec(mp, fpR) ? TXT : MUT));
-            ic_rotate(rotR.x + 16, rotR.y + 16, 9, CheckCollisionPointRec(mp, rotR) ? TXT : MUT);
+            if (fwR.width > 0) ic_fit_width(fwR.x + 16, fwR.y + 16, 9, V.fit == FIT_WIDTH ? ACCENT : (CheckCollisionPointRec(mp, fwR) ? TXT : MUT));
+            if (fpR.width > 0) ic_fit_page(fpR.x + 16, fpR.y + 16, 9, V.fit == FIT_PAGE ? ACCENT : (CheckCollisionPointRec(mp, fpR) ? TXT : MUT));
+            if (rotR.width > 0) ic_rotate(rotR.x + 16, rotR.y + 16, 9, CheckCollisionPointRec(mp, rotR) ? TXT : MUT);
             // mode toggle
             bool mh = CheckCollisionPointRec(mp, modeR);
-            DrawRectangleRoundedLines(modeR, 0.4f, 8, mh ? ACCENT : alpha(MUT, 120));
+            if (modeR.width > 0) rr_line(modeR, 0.4f, mh ? ACCENT : alpha(MUT, 120));
             const char *mn = V.mode == 0 ? "1 page" : V.mode == 1 ? "scroll" : "2-up";
-            Vector2 mm = MeasureTextEx(fSmall, mn, 15, 0.2f);
-            DrawTextEx(fSmall, mn, (Vector2){ modeR.x + (modeR.width - mm.x) / 2, modeR.y + 8 }, 15, 0.2f, mh ? ACCENT : MUT);
+            if (modeR.width > 0) text_center(fSmall, mn, modeR, 15, 0.2f, mh ? ACCENT : MUT);
             // tool buttons (select / hand / highlight / pen / note)
             void (*ticons[5])(float, float, float, Color) = { ic_ibeam, ic_hand, ic_marker, ic_pen, ic_note };
             for (int ti = 0; ti < 5; ti++) {
-                Rectangle tr2 = toolBtns[ti]; bool act = (g_tool == ti), hv = CheckCollisionPointRec(mp, tr2);
-                if (act) DrawRectangleRounded(tr2, 0.3f, 6, alpha(ACCENT, 40));
+                Rectangle tr2 = toolBtns[ti]; if (tr2.width <= 0) continue; bool act = (g_tool == ti), hv = CheckCollisionPointRec(mp, tr2);
+                if (act) gx_rrect(tr2, 8, alpha(ACCENT, 40));
                 ticons[ti](tr2.x + 15, tr2.y + 16, 9, act ? ACCENT : (hv ? TXT : MUT));
             }
         }
@@ -1441,21 +1512,21 @@ int main(int argc, char **argv) {
 
         // ---- right panel ----
         if (panel_open) {
-            DrawRectangleRec(panelR, PANELC);
-            DrawRectangle((int)panelR.x, (int)panelR.y, 1, (int)panelR.height, alpha(WHITE, 18));
+            gx_rect(panelR, PANELC);
+            gx_rect((Rectangle){ panelR.x, panelR.y, 1, panelR.height }, alpha(WHITE, 18));
             float px = panelR.x + 16, py = panelR.y + 14, iw = panelR.width - 30;
             const char *titles[] = { "", "OUTLINE", "THUMBNAILS", "SEARCH", "SETTINGS" };
-            DrawTextEx(fSmall, titles[g_panel], (Vector2){ px, py }, 15, 2.5f, ACCENT);
+            gx_text(fSmall, titles[g_panel], (Vector2){ px, py }, 15, 2.5f, ACCENT);
             py += 34;
-            BeginScissorMode((int)panelR.x, (int)py, (int)panelR.width, (int)(panelR.y + panelR.height - py));
+            gx_scissor((Rectangle){ panelR.x, py, panelR.width, panelR.y + panelR.height - py });
             if (g_panel == PANEL_OUTLINE) {
-                if (g_outline_n == 0) DrawTextEx(fSmall, "No outline in this PDF", (Vector2){ px, py + 6 }, 17, 0.2f, MUT);
+                if (g_outline_n == 0) gx_text(fSmall, "No outline in this PDF", (Vector2){ px, py + 6 }, 17, 0.2f, MUT);
                 float y = py - g_outline_scroll;
                 for (int i = 0; i < g_outline_n; i++) {
                     float rh = 30; Rectangle row = { panelR.x + 4, y, panelR.width - 8, rh - 2 };
                     if (y + rh > py - 2 && y < panelR.y + panelR.height) {
                         bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
-                        if (hov) DrawRectangleRounded(row, 0.3f, 5, alpha(WHITE, 14));
+                        if (hov) rr(row, 0.3f, alpha(WHITE, 14));
                         bool cur = (g_outline[i].page == curPage);
                         draw_fit(fSmall, g_outline[i].title, (Vector2){ px + g_outline[i].level * 14, y + 6 }, 16, 0.1f, cur ? ACCENT : alpha(TXT, 220), iw - g_outline[i].level * 14);
                         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && g_outline[i].page >= 0) { view_goto_page(&V, g_outline[i].page); consumed = true; }
@@ -1474,15 +1545,17 @@ int main(int argc, char **argv) {
                     Rectangle tr = { panelR.x + (panelR.width - tw) / 2, y, tw, th };
                     if (y + th > py - 4 && y < panelR.y + panelR.height) {
                         bool hov = CheckCollisionPointRec(mp, tr) && CheckCollisionPointRec(mp, panelR);
-                        if (i == curPage) DrawRectangleLinesEx((Rectangle){ tr.x - 3, tr.y - 3, tr.width + 6, tr.height + 6 }, 2, ACCENT);
+                        if (i == curPage) gx_rrect_line((Rectangle){ tr.x - 3, tr.y - 3, tr.width + 6, tr.height + 6 }, 0, 2, ACCENT);
                         // request + draw a small raster for the thumb
-                        int rw = (int)tw, rh = (int)th;
-                        raster_request(P, i, rw, rh, V.rotate, 500 + abs(i - curPage));
+                        // A page the canvas is already showing shares its (sharper) raster;
+                        // asking for a second size would make the two requests fight.
+                        int rw = (int)(tw * S), rh = (int)(th * S);
+                        if (i < rq_lo || i > rq_hi) raster_request(P, i, rw, rh, V.rotate, 500 + abs(i - curPage));
                         Texture2D *t = raster_get(P, i);
                         if (t) DrawTexturePro(*t, (Rectangle){ 0, 0, (float)t->width, (float)t->height }, tr, (Vector2){ 0, 0 }, 0, WHITE);
-                        else DrawRectangleRec(tr, PAGEBG);
+                        else gx_rect(tr, PAGEBG);
                         char pn[16]; snprintf(pn, sizeof pn, "%d", i + 1);
-                        DrawTextEx(fSmall, pn, (Vector2){ tr.x + 4, tr.y + th + 2 }, 13, 0.2f, hov ? TXT : MUT);
+                        gx_text(fSmall, pn, (Vector2){ tr.x + 4, tr.y + th + 2 }, 13, 0.2f, hov ? TXT : MUT);
                         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { view_goto_page(&V, i); consumed = true; }
                     }
                     y += th + 26;
@@ -1495,17 +1568,16 @@ int main(int argc, char **argv) {
                 bool fh = CheckCollisionPointRec(mp, fld) && CheckCollisionPointRec(mp, panelR);
                 bool hasq = g_search_query[0] != 0;
                 Rectangle clrR = { fld.x + fld.width - 28, fld.y + 4, 24, 24 };
-                DrawRectangleRounded(fld, 0.3f, 8, BG1);
-                DrawRectangleRoundedLines(fld, 0.3f, 8, g_search_focus ? alpha(ACCENT, 160) : alpha(MUT, 90));
-                if (!hasq && !g_search_focus) DrawTextEx(fSmall, "Find in document…", (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, alpha(MUT, 150));
+                rr(fld, 0.3f, BG1);
+                rr_line(fld, 0.3f, g_search_focus ? alpha(ACCENT, 160) : alpha(MUT, 90));
+                if (!hasq && !g_search_focus) gx_text(fSmall, "Find in document…", (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, alpha(MUT, 150));
                 else { char shown[300]; snprintf(shown, sizeof shown, "%s%s", g_search_query, g_search_focus ? "|" : ""); draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, hasq ? iw - 40 : iw - 16); }
                 // clear (×) button
                 bool overClr = false;
                 if (hasq) {
                     overClr = CheckCollisionPointRec(mp, clrR) && CheckCollisionPointRec(mp, panelR);
                     Vector2 c0 = { clrR.x + 12, clrR.y + 12 }; Color cc = overClr ? TXT : alpha(MUT, 180);
-                    DrawLineEx((Vector2){ c0.x - 5, c0.y - 5 }, (Vector2){ c0.x + 5, c0.y + 5 }, 2.0f, cc);
-                    DrawLineEx((Vector2){ c0.x + 5, c0.y - 5 }, (Vector2){ c0.x - 5, c0.y + 5 }, 2.0f, cc);
+                    ic_cross(c0.x, c0.y, 5, 1.6f, cc);
                     if (overClr && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_search_query[0] = 0; pdf_search_clear(P); g_search_cur = -1; g_searching = false; g_search_focus = true; consumed = true; }
                 }
                 if (fh && !overClr && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { g_search_focus = true; consumed = true; }
@@ -1515,42 +1587,44 @@ int main(int argc, char **argv) {
                 if (g_searching) snprintf(info, sizeof info, "Searching…  %d", cnt);
                 else if (g_search_query[0]) snprintf(info, sizeof info, "%d match%s", cnt, cnt == 1 ? "" : "es");
                 else snprintf(info, sizeof info, "Type and press Enter");
-                DrawTextEx(fSmall, info, (Vector2){ px, py + 4 }, 16, 0.2f, MUT);
+                gx_text(fSmall, info, (Vector2){ px, py + 4 }, 16, 0.2f, MUT);
                 Rectangle pvR = { panelR.x + panelR.width - 90, py, 34, 28 }, nxR = { panelR.x + panelR.width - 48, py, 34, 28 };
                 if (cnt > 0) {
-                    DrawRectangleRoundedLines(pvR, 0.4f, 6, CheckCollisionPointRec(mp, pvR) ? ACCENT : alpha(MUT, 120));
-                    DrawRectangleRoundedLines(nxR, 0.4f, 6, CheckCollisionPointRec(mp, nxR) ? ACCENT : alpha(MUT, 120));
+                    rr_line(pvR, 0.4f, CheckCollisionPointRec(mp, pvR) ? ACCENT : alpha(MUT, 120));
+                    rr_line(nxR, 0.4f, CheckCollisionPointRec(mp, nxR) ? ACCENT : alpha(MUT, 120));
                     ic_chev_left(pvR.x + 17, pvR.y + 14, 7, TXT); ic_chev_right(nxR.x + 17, nxR.y + 14, 7, TXT);
                     if (CheckCollisionPointRec(mp, pvR) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { search_goto(-1); consumed = true; }
                     if (CheckCollisionPointRec(mp, nxR) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { search_goto(1); consumed = true; }
                 }
-                if (g_search_cur >= 0) { char cc[40]; snprintf(cc, sizeof cc, "%d / %d", g_search_cur + 1, cnt); DrawTextEx(fSmall, cc, (Vector2){ px, py + 34 }, 15, 0.2f, ACCENT); }
+                if (g_search_cur >= 0) { char cc[40]; snprintf(cc, sizeof cc, "%d / %d", g_search_cur + 1, cnt); gx_text(fSmall, cc, (Vector2){ px, py + 34 }, 15, 0.2f, ACCENT); }
                 py += 70;
                 const char *opts[2] = { "Match case", "Whole word" }; bool ov[2] = { g_search_case, g_search_word };
                 for (int oi = 0; oi < 2; oi++) {
                     float yy = py + oi * 34; Rectangle row = { px - 4, yy - 4, iw + 8, 30 };
                     bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
-                    DrawRectangleRounded((Rectangle){ px, yy, 18, 18 }, 0.25f, 4, ov[oi] ? ACCENT : TRK);
-                    DrawTextEx(fSmall, opts[oi], (Vector2){ px + 28, yy }, 15, 0.2f, TXT);
+                    rr((Rectangle){ px, yy, 18, 18 }, 0.3f, ov[oi] ? ACCENT : TRK);
+                    if (ov[oi]) { gx_line_round((Vector2){ px + 4.5f, yy + 9.5f }, (Vector2){ px + 7.8f, yy + 12.8f }, 1.8f, BG1);
+                                  gx_line_round((Vector2){ px + 7.8f, yy + 12.8f }, (Vector2){ px + 13.5f, yy + 5.8f }, 1.8f, BG1); }
+                    gx_text(fSmall, opts[oi], (Vector2){ px + 28, yy }, 15, 0.2f, TXT);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { if (oi == 0) g_search_case = !g_search_case; else g_search_word = !g_search_word; run_search(); consumed = true; }
                 }
                 py += 76;
                 // ---- results list: page number + a line of context per match ----
-                DrawRectangle((int)px, (int)py - 10, (int)iw, 1, alpha(WHITE, 14));
+                gx_rect((Rectangle){ px, (int)py - 10, iw, 1 }, alpha(WHITE, 14));
                 float listTop = py, listBot = panelR.y + panelR.height;
                 const float RH = 46;
                 if (g_snip_n == 0 && cnt > 0 && !g_searching)
-                    DrawTextEx(fSmall, "Collecting context…", (Vector2){ px, listTop + 6 }, 15, 0.2f, MUT);
+                    gx_text(fSmall, "Collecting context…", (Vector2){ px, listTop + 6 }, 15, 0.2f, MUT);
                 float ry = listTop - g_results_scroll;
                 for (int i = 0; i < g_snip_n; i++) {
                     if (ry + RH > listTop - 2 && ry < listBot) {
                         Rectangle row = { panelR.x + 4, ry, panelR.width - 8, RH - 4 };
                         bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
                         bool cur = (i == g_search_cur);
-                        if (cur)      DrawRectangleRounded(row, 0.2f, 5, alpha(ACCENT, 30));
-                        else if (hov) DrawRectangleRounded(row, 0.2f, 5, alpha(WHITE, 12));
+                        if (cur)      rr(row, 0.2f, alpha(ACCENT, 30));
+                        else if (hov) rr(row, 0.2f, alpha(WHITE, 12));
                         char pl[24]; snprintf(pl, sizeof pl, "p.%d", g_snip_page[i] + 1);
-                        DrawTextEx(fSmall, pl, (Vector2){ px, ry + 5 }, 13, 0.2f, cur ? ACCENT : alpha(MUT, 200));
+                        gx_text(fSmall, pl, (Vector2){ px, ry + 5 }, 13, 0.2f, cur ? ACCENT : alpha(MUT, 200));
                         draw_fit(fSmall, g_snip_txt[i], (Vector2){ px, ry + 21 }, 14, 0.1f, cur ? TXT : alpha(TXT, 200), iw);
                         if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                             g_search_cur = i;
@@ -1563,7 +1637,7 @@ int main(int argc, char **argv) {
                 float maxrs = g_snip_n * RH - (listBot - listTop);
                 g_results_scroll = clampf(g_results_scroll, 0, maxrs > 0 ? maxrs : 0);
                 if (g_snip_n >= SNIP_MAX)
-                    DrawTextEx(fSmall, "first 400 shown", (Vector2){ px, listBot - 18 }, 12, 0.2f, alpha(MUT, 170));
+                    gx_text(fSmall, "first 400 shown", (Vector2){ px, listBot - 18 }, 12, 0.2f, alpha(MUT, 170));
             } else if (g_panel == PANEL_SETTINGS) {
                 const char *labels[4] = { "Always on top", "Page shadow", "Resume reading position", "Hisashi menubar" };
                 bool st[4] = { g_aot, CFG.page_shadow, CFG.resume, CFG.hisashi_menubar };
@@ -1571,11 +1645,9 @@ int main(int argc, char **argv) {
                     float yy = py + i * 44;
                     Rectangle row = { px - 4, yy - 4, iw + 8, 38 };
                     bool hov = CheckCollisionPointRec(mp, row) && CheckCollisionPointRec(mp, panelR);
-                    if (hov) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 10));
+                    if (hov) rr(row, 0.3f, alpha(WHITE, 10));
                     draw_fit(fSmall, labels[i], (Vector2){ px, yy + 4 }, 17, 0.2f, TXT, iw - 62);
-                    float tx = panelR.x + panelR.width - 64;
-                    DrawRectangleRounded((Rectangle){ tx, yy, 46, 24 }, 1, 8, st[i] ? ACCENT : TRK);
-                    scircle(st[i] ? tx + 46 - 12 : tx + 12, yy + 12, 9, st[i] ? BG1 : alpha(TXT, 210));
+                    draw_toggle(panelR.x + panelR.width - 16 - 44, yy + 1, st[i]);
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                         if (i == 0) { g_aot = !g_aot; if (g_aot) SetWindowState(FLAG_WINDOW_TOPMOST); else ClearWindowState(FLAG_WINDOW_TOPMOST); }
                         else if (i == 1) CFG.page_shadow = !CFG.page_shadow;
@@ -1585,55 +1657,54 @@ int main(int argc, char **argv) {
                     }
                     if (i == 3) {   // the menubar row carries a live status line
                         const char *status = !CFG.hisashi_menubar ? "off" : menubar_connected() ? "connected" : "waiting for Hisashi";
-                        DrawTextEx(fSmall, status, (Vector2){ px, yy + 24 }, 12, 0.2f, alpha(MUT, 200));
+                        gx_text(fSmall, status, (Vector2){ px, yy + 24 }, 12, 0.2f, alpha(MUT, 200));
                     }
                 }
                 // ---- page tone ----
                 float ty = py + 4 * 44 + 18;
-                DrawTextEx(fSmall, "PAGE TONE", (Vector2){ px, ty }, 13, 2.0f, ACCENT);
+                gx_text(fSmall, "PAGE TONE", (Vector2){ px, ty }, 13, 2.0f, ACCENT);
                 ty += 24;
                 float cw = (iw - 18) / 4;
                 for (int t = 0; t < 4; t++) {
                     Rectangle chip = { px + t * (cw + 6), ty, cw, 28 };
                     bool sel = (CFG.page_tone == t), hov = CheckCollisionPointRec(mp, chip) && CheckCollisionPointRec(mp, panelR);
-                    if (sel) DrawRectangleRounded(chip, 0.4f, 8, alpha(ACCENT, 42));
-                    DrawRectangleRoundedLines(chip, 0.4f, 8, sel ? ACCENT : alpha(MUT, hov ? 170 : 90));
+                    if (sel) rr(chip, 0.4f, alpha(ACCENT, 42));
+                    rr_line(chip, 0.4f, sel ? ACCENT : alpha(MUT, hov ? 170 : 90));
                     const char *tn2 = tone_name(t);
-                    Vector2 tm = MeasureTextEx(fSmall, tn2, 14, 0.2f);
-                    DrawTextEx(fSmall, tn2, (Vector2){ chip.x + (chip.width - tm.x) / 2, chip.y + 7 }, 14, 0.2f, sel ? ACCENT : (hov ? TXT : MUT));
+                    text_center(fSmall, tn2, chip, 14, 0.2f, sel ? ACCENT : (hov ? TXT : MUT));
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act_set_tone(t); consumed = true; }
                 }
-                DrawTextEx(fSmall, "N cycles the tone", (Vector2){ px, ty + 34 }, 12, 0.2f, alpha(MUT, 190));
+                gx_text(fSmall, "N cycles the tone", (Vector2){ px, ty + 34 }, 12, 0.2f, alpha(MUT, 190));
                 // ---- document properties ----
                 if (g_have_doc) {
                     Rectangle pb = { px, ty + 62, iw, 32 };
                     bool hov = CheckCollisionPointRec(mp, pb) && CheckCollisionPointRec(mp, panelR);
-                    DrawRectangleRoundedLines(pb, 0.35f, 8, hov ? ACCENT : alpha(MUT, 110));
-                    DrawTextEx(fSmall, "Document properties", (Vector2){ pb.x + 12, pb.y + 8 }, 15, 0.2f, hov ? ACCENT : TXT);
-                    DrawTextEx(fSmall, "Ctrl+D", (Vector2){ pb.x + pb.width - 54, pb.y + 9 }, 13, 0.2f, alpha(MUT, 180));
+                    rr_line(pb, 0.35f, hov ? ACCENT : alpha(MUT, 110));
+                    gx_text(fSmall, "Document properties", (Vector2){ pb.x + 12, pb.y + 8 }, 15, 0.2f, hov ? ACCENT : TXT);
+                    gx_text(fSmall, "Ctrl+D", (Vector2){ pb.x + pb.width - 54, pb.y + 9 }, 13, 0.2f, alpha(MUT, 180));
                     if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act_props(); consumed = true; }
                 }
-                DrawTextEx(fSmall, "pidi v" PIDI_VERSION "  ·  PDFium + raylib", (Vector2){ px, panelR.y + panelR.height - 30 }, 14, 0.2f, alpha(MUT, 200));
+                gx_text(fSmall, "pidi v" PIDI_VERSION "  ·  PDFium + raylib", (Vector2){ px, panelR.y + panelR.height - 30 }, 14, 0.2f, alpha(MUT, 200));
             }
-            EndScissorMode();
+            gx_scissor_end();
         }
 
         // ---- OSD toast ----
         if (now < g_osd_until) {
             float k = clampf((float)((g_osd_until - now) / 0.4), 0, 1);
-            Vector2 mw = MeasureTextEx(fUI, g_osd, 22, 0.3f);
+            Vector2 mw = gx_measure(fUI, g_osd, 22, 0.3f);
             float ox = (canvasW - mw.x) / 2, oy = H - BBH - 64;
-            DrawRectangleRounded((Rectangle){ ox - 18, oy - 9, mw.x + 36, 42 }, 0.5f, 10, alpha(BG1, (unsigned char)(200 * k)));
-            DrawTextEx(fUI, g_osd, (Vector2){ ox, oy }, 22, 0.3f, alpha(TXT, (unsigned char)(255 * k)));
+            rr((Rectangle){ ox - 18, oy - 9, mw.x + 36, 42 }, 0.5f, alpha(BG1, (unsigned char)(200 * k)));
+            gx_text(fUI, g_osd, (Vector2){ ox, oy }, 22, 0.3f, alpha(TXT, (unsigned char)(255 * k)));
         }
         // ---- corner note ----
         if (now < g_note_until) {
             float k = clampf((float)((g_note_until - now) / 0.5), 0, 1);
-            Vector2 mw = MeasureTextEx(fSmall, g_note, 17, 0.2f);
+            Vector2 mw = gx_measure(fSmall, g_note, 17, 0.2f);
             float bw = mw.x + 38, bh = 46;
             float nx = (panel_open ? panelR.x : (float)W) - bw - 16, ny = topH + 14;
-            DrawRectangleRounded((Rectangle){ nx, ny, bw, bh }, 0.3f, 10, alpha(BG0, (unsigned char)(240 * k)));
-            DrawRectangleRounded((Rectangle){ nx, ny + 8, 4, bh - 16 }, 1, 4, alpha(ACCENT, (unsigned char)(255 * k)));
+            rr((Rectangle){ nx, ny, bw, bh }, 0.3f, alpha(BG0, (unsigned char)(240 * k)));
+            rr((Rectangle){ nx, ny + 8, 4, bh - 16 }, 1, alpha(ACCENT, (unsigned char)(255 * k)));
             draw_fit(fSmall, g_note, (Vector2){ nx + 16, ny + (bh - mw.y) / 2 }, 17, 0.2f, alpha(TXT, (unsigned char)(255 * k)), bw - 28);
         }
 
@@ -1645,64 +1716,59 @@ int main(int argc, char **argv) {
             const char **items = (g_ctx_kind == 0) ? selItems : annItems;
             float CW = 204, RH = 30, CPAD = 6, chh = cn * RH + 2 * CPAD;
             Rectangle ctxR = { g_ctx_x, g_ctx_y, CW, chh };
-            DrawRectangleRounded((Rectangle){ ctxR.x + 2, ctxR.y + 3, CW, chh }, 0.12f, 10, alpha(BLACK, 110));
-            DrawRectangleRounded(ctxR, 0.12f, 10, alpha(BG0, 250));
-            DrawRectangleRoundedLines(ctxR, 0.12f, 10, alpha(ACCENT, 90));
+            card(ctxR, 10, alpha(WHITE, 30));
             for (int i = 0; i < cn; i++) {
                 Rectangle row = { ctxR.x + 4, ctxR.y + CPAD + i * RH, CW - 8, RH };
                 bool hv = CheckCollisionPointRec(mp, row);
-                if (hv) DrawRectangleRounded(row, 0.3f, 6, alpha(WHITE, 16));
-                Color tc = (g_ctx_kind == 1) ? (Color){ 235, 110, 90, 255 } : (hv ? ACCENT : TXT);
-                DrawTextEx(fSmall, items[i], (Vector2){ row.x + 14, row.y + 7 }, 16, 0.2f, tc);
+                if (hv) rr(row, 0.3f, alpha(WHITE, 16));
+                Color tc = (g_ctx_kind == 1) ? WARN : (hv ? ACCENT : TXT);
+                gx_text(fSmall, items[i], (Vector2){ row.x + 14, row.y + 7 }, 16, 0.2f, tc);
             }
         }
 
         // ---- sticky-note entry ----
         if (g_noteinput) {
             float bw = 320, bh = 122, bx = clampf((float)g_note_dx, 8, W - bw - 8), byy = clampf((float)g_note_dy, TBH + 8, H - bh - 8);
-            DrawRectangleRounded((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, PANELC);
-            DrawRectangleRoundedLines((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, alpha(ACCENT, 110));
-            DrawTextEx(fUI, "Sticky note", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
+            card((Rectangle){ bx, byy, bw, bh }, 12, alpha(ACCENT, 110));
+            gx_text(fUI, "Sticky note", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
             Rectangle fld = { bx + 16, byy + 44, bw - 32, 34 };
-            DrawRectangleRounded(fld, 0.3f, 8, BG1);
+            rr(fld, 0.3f, BG1);
             char shown[300]; snprintf(shown, sizeof shown, "%s|", g_note_buf);
             draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, fld.width - 16);
-            DrawTextEx(fSmall, "Enter = add     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
+            gx_text(fSmall, "Enter = add     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
         }
 
         // ---- form-field entry ----
         if (g_forminput) {
             float bw = 360, bh = 122, bx = clampf((float)g_form_dx, 8, W - bw - 8), byy = clampf((float)g_form_dy, TBH + 8, H - bh - 8);
-            DrawRectangleRounded((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, PANELC);
-            DrawRectangleRoundedLines((Rectangle){ bx, byy, bw, bh }, 0.08f, 10, alpha(ACCENT, 110));
-            DrawTextEx(fUI, "Form field", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
+            card((Rectangle){ bx, byy, bw, bh }, 12, alpha(ACCENT, 110));
+            gx_text(fUI, "Form field", (Vector2){ bx + 16, byy + 12 }, 18, 0.3f, ACCENT);
             Rectangle fld = { bx + 16, byy + 44, bw - 32, 34 };
-            DrawRectangleRounded(fld, 0.3f, 8, BG1);
+            rr(fld, 0.3f, BG1);
             char shown[1100]; snprintf(shown, sizeof shown, "%s|", g_form_buf);
             draw_fit(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 8 }, 16, 0.2f, TXT, fld.width - 16);
-            DrawTextEx(fSmall, "Enter = fill     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
+            gx_text(fSmall, "Enter = fill     Esc = cancel", (Vector2){ bx + 16, byy + 90 }, 13, 0.2f, MUT);
         }
 
         // ---- password modal ----
         if (g_pw_active) {
-            DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
+            gx_rect((Rectangle){ 0, 0, W, H }, alpha(BLACK, 150));
             float mwid = 420, mh = 170, mx = (W - mwid) / 2, myy = (H - mh) / 2;
-            DrawRectangleRounded((Rectangle){ mx, myy, mwid, mh }, 0.06f, 12, PANELC);
-            DrawRectangleRoundedLines((Rectangle){ mx, myy, mwid, mh }, 0.06f, 12, alpha(ACCENT, 90));
-            DrawTextEx(fUI, "Password required", (Vector2){ mx + 26, myy + 22 }, 22, 0.3f, TXT);
-            DrawTextEx(fSmall, "This PDF is encrypted. Enter the password:", (Vector2){ mx + 26, myy + 58 }, 16, 0.2f, MUT);
+            card((Rectangle){ mx, myy, mwid, mh }, 14, alpha(WHITE, 30));
+            gx_text(fUI, "Password required", (Vector2){ mx + 26, myy + 22 }, 22, 0.3f, TXT);
+            gx_text(fSmall, "This PDF is encrypted. Enter the password:", (Vector2){ mx + 26, myy + 58 }, 16, 0.2f, MUT);
             Rectangle fld = { mx + 26, myy + 88, mwid - 52, 34 };
-            DrawRectangleRounded(fld, 0.3f, 8, BG1);
-            DrawRectangleRoundedLines(fld, 0.3f, 8, alpha(ACCENT, 120));
+            rr(fld, 0.3f, BG1);
+            rr_line(fld, 0.3f, alpha(ACCENT, 120));
             char masked[130]; int pn = (int)strlen(g_pw_buf); for (int i = 0; i < pn && i < 128; i++) masked[i] = '*'; masked[pn < 128 ? pn : 128] = 0;
             char shown[140]; snprintf(shown, sizeof shown, "%s|", masked);
-            DrawTextEx(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 7 }, 18, 0.2f, TXT);
-            DrawTextEx(fSmall, "Enter = unlock      Esc = cancel", (Vector2){ mx + 26, myy + 134 }, 14, 0.2f, MUT);
+            gx_text(fSmall, shown, (Vector2){ fld.x + 10, fld.y + 7 }, 18, 0.2f, TXT);
+            gx_text(fSmall, "Enter = unlock      Esc = cancel", (Vector2){ mx + 26, myy + 134 }, 14, 0.2f, MUT);
         }
 
         // ---- document properties ----
         if (g_props && g_have_doc) {
-            DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
+            gx_rect((Rectangle){ 0, 0, W, H }, alpha(BLACK, 150));
             const PdfInfo *pi = &g_pinfo;
             const char *lab[16]; char val[16][400]; int rn = 0;
             #define PROW(l, ...) do { if (rn < 16) { lab[rn] = (l); snprintf(val[rn], sizeof val[rn], __VA_ARGS__); rn++; } } while (0)
@@ -1726,29 +1792,26 @@ int main(int argc, char **argv) {
             #undef PROW
 
             const float rowh = 26, labw = 116;
-            float cwid = (float)W - 120; if (cwid > 620) cwid = 620; if (cwid < 360) cwid = 360;
+            float cwid = W - 120; if (cwid > 620) cwid = 620; if (cwid < 360) cwid = 360;
             float chh = 74 + rn * rowh + 30;
             float cx = (W - cwid) / 2, cy = (H - chh) / 2; if (cy < 12) cy = 12;
-            DrawRectangleRounded((Rectangle){ cx + 3, cy + 5, cwid, chh }, 0.05f, 12, alpha(BLACK, 110));
-            DrawRectangleRounded((Rectangle){ cx, cy, cwid, chh }, 0.05f, 12, PANELC);
-            DrawRectangleRoundedLines((Rectangle){ cx, cy, cwid, chh }, 0.05f, 12, alpha(ACCENT, 100));
-            DrawTextEx(fUI, "Document properties", (Vector2){ cx + 26, cy + 22 }, 22, 0.3f, TXT);
-            DrawRectangle((int)(cx + 26), (int)(cy + 58), (int)(cwid - 52), 1, alpha(WHITE, 16));
+            card((Rectangle){ cx, cy, cwid, chh }, 14, alpha(WHITE, 30));
+            gx_text(fUI, "Document properties", (Vector2){ cx + 26, cy + 22 }, 22, 0.3f, TXT);
+            gx_rect((Rectangle){ cx + 26, cy + 58, cwid - 52, 1 }, alpha(WHITE, 16));
             for (int i = 0; i < rn; i++) {
                 float ry2 = cy + 74 + i * rowh;
-                DrawTextEx(fSmall, lab[i], (Vector2){ cx + 26, ry2 }, 15, 0.2f, alpha(MUT, 220));
+                gx_text(fSmall, lab[i], (Vector2){ cx + 26, ry2 }, 15, 0.2f, alpha(MUT, 220));
                 draw_fit(fSmall, val[i], (Vector2){ cx + 26 + labw, ry2 }, 15, 0.2f, TXT, cwid - 52 - labw);
             }
-            DrawTextEx(fSmall, "Esc or click to close", (Vector2){ cx + 26, cy + chh - 26 }, 13, 0.2f, alpha(MUT, 190));
+            gx_text(fSmall, "Esc or click to close", (Vector2){ cx + 26, cy + chh - 26 }, 13, 0.2f, alpha(MUT, 190));
         }
 
         // ---- unsaved-changes modal ----
         if (g_confirm) {
-            DrawRectangle(0, 0, W, H, alpha(BLACK, 150));
+            gx_rect((Rectangle){ 0, 0, W, H }, alpha(BLACK, 150));
             float mwid = 470, mhh = 184, mx = (W - mwid) / 2, myy = (H - mhh) / 2;
-            DrawRectangleRounded((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, PANELC);
-            DrawRectangleRoundedLines((Rectangle){ mx, myy, mwid, mhh }, 0.06f, 12, alpha(ACCENT, 100));
-            DrawTextEx(fUI, "Unsaved changes", (Vector2){ mx + 26, myy + 24 }, 24, 0.3f, TXT);
+            card((Rectangle){ mx, myy, mwid, mhh }, 14, alpha(WHITE, 30));
+            gx_text(fUI, "Unsaved changes", (Vector2){ mx + 26, myy + 24 }, 24, 0.3f, TXT);
             int ndirty = dirty_tab_count();
             bool closing = (g_confirm_action == CONFIRM_CLOSE);
             const char *q = closing ? "Save changes before closing this tab?" : "Save changes before quitting?";
@@ -1766,22 +1829,29 @@ int main(int argc, char **argv) {
             }
             draw_fit(fSmall, who, (Vector2){ mx + 26, myy + 86 }, 16, 0.2f, alpha(TXT, 210), mwid - 52);
             bool hs = CheckCollisionPointRec(mp, qcSaveR), hd = CheckCollisionPointRec(mp, qcDontR), hc = CheckCollisionPointRec(mp, qcCancR);
-            Color warn = { 235, 110, 90, 255 };
+            Color warn = WARN;
             const char *saveLbl = (!closing && ndirty > 1) ? "Save all" : "Save";
-            DrawRectangleRounded(qcSaveR, 0.4f, 8, hs ? ACCENT : alpha(ACCENT, 185));
-            Vector2 ms = MeasureTextEx(fSmall, saveLbl, 17, 0.2f);
-            DrawTextEx(fSmall, saveLbl, (Vector2){ qcSaveR.x + (qcSaveR.width - ms.x) / 2, qcSaveR.y + 8 }, 17, 0.2f, BG1);
-            DrawRectangleRoundedLines(qcDontR, 0.4f, 8, hd ? warn : alpha(MUT, 130));
-            Vector2 md = MeasureTextEx(fSmall, "Don't save", 16, 0.2f);
-            DrawTextEx(fSmall, "Don't save", (Vector2){ qcDontR.x + (qcDontR.width - md.x) / 2, qcDontR.y + 9 }, 16, 0.2f, hd ? warn : TXT);
-            DrawRectangleRoundedLines(qcCancR, 0.4f, 8, hc ? ACCENT : alpha(MUT, 130));
-            Vector2 mc = MeasureTextEx(fSmall, "Cancel", 16, 0.2f);
-            DrawTextEx(fSmall, "Cancel", (Vector2){ qcCancR.x + (qcCancR.width - mc.x) / 2, qcCancR.y + 9 }, 16, 0.2f, hc ? ACCENT : TXT);
+            rr(qcSaveR, 0.4f, hs ? ACCENT : alpha(ACCENT, 185));
+            text_center(fSmall, saveLbl, qcSaveR, 17, 0.2f, BG1);
+            rr_line(qcDontR, 0.4f, hd ? warn : alpha(MUT, 130));
+            text_center(fSmall, "Don't save", qcDontR, 16, 0.2f, hd ? warn : TXT);
+            rr_line(qcCancR, 0.4f, hc ? ACCENT : alpha(MUT, 130));
+            text_center(fSmall, "Cancel", qcCancR, 16, 0.2f, hc ? ACCENT : TXT);
         }
 
-        EndDrawing();
+        rlPopMatrix();
+        if (g_shot) {
+            EndTextureMode();
+            if (frame + 1 == shot_frame) {
+                Image si = LoadImageFromTexture(shot_rt.texture);
+                ImageFlipVertical(&si);
+                ImageFormat(&si, PIXELFORMAT_UNCOMPRESSED_R8G8B8);   // the target's alpha is blend residue, not coverage
+                ExportImage(si, getenv("PIDI_SHOT_OUT") ? getenv("PIDI_SHOT_OUT") : "pidi_shot.png");
+                UnloadImage(si);
+            }
+            BeginDrawing(); ClearBackground(BLACK); EndDrawing();   // keeps the frame clock and event pump going
+        } else EndDrawing();
         frame++;
-        if (shot_frame > 0 && frame == shot_frame) TakeScreenshot("pidi_shot.png");
         if (shot_frame > 0 && frame == shot_frame + 3) break;
     }
 
@@ -1789,7 +1859,7 @@ int main(int argc, char **argv) {
     CFG.always_on_top = g_aot; CFG.layout_mode = V.mode; CFG.fit_mode = V.fit;
     for (int i = 0; i < g_ndocs; i++) doc_remember_pos(&g_docs[i]);   // every tab, not just the active one
     if (!g_maximized && !g_fullscreen) { Vector2 wp = GetWindowPosition(); CFG.win_x = (int)wp.x; CFG.win_y = (int)wp.y; CFG.win_w = GetScreenWidth(); CFG.win_h = GetScreenHeight(); CFG.has_win = true; }
-    config_save(&CFG);
+    if (!g_shot) config_save(&CFG);
 
     menubar_shutdown();
     raster_shutdown();
@@ -1799,7 +1869,8 @@ int main(int argc, char **argv) {
         free(g_docs[i].pw); free(g_docs[i].ph); g_docs[i].pw = g_docs[i].ph = NULL;
     }
     pdf_global_shutdown();
-    UnloadFont(fBig); UnloadFont(fUI); UnloadFont(fSmall);
+    if (shot_rt.id) UnloadRenderTexture(shot_rt);
+    gx_shutdown();
     CloseWindow();
     return 0;
 }

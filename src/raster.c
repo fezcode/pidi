@@ -264,11 +264,15 @@ Texture2D *raster_get(Pdf *p, int page) {
         // upload on the main thread
         if (s->tex_valid && s->tex_w == s->have_w && s->tex_h == s->have_h) {
             UpdateTexture(s->tex, s->rgba);
+            GenTextureMipmaps(&s->tex);
         } else {
             if (s->tex_valid) UnloadTexture(s->tex);
             Image im = { s->rgba, s->have_w, s->have_h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
             s->tex = LoadTextureFromImage(im);
-            SetTextureFilter(s->tex, TEXTURE_FILTER_BILINEAR);
+            // Mipmapped: the same raster serves the canvas (2x down) and a thumbnail
+            // (10x down); plain bilinear would alias badly on the small one.
+            GenTextureMipmaps(&s->tex);
+            SetTextureFilter(s->tex, TEXTURE_FILTER_TRILINEAR);
             s->tex_valid = true; s->tex_w = s->have_w; s->tex_h = s->have_h;
         }
         free(s->rgba); s->rgba = NULL; s->ready = false;
